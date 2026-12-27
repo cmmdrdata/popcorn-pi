@@ -1064,6 +1064,13 @@ class PopcornPi:
         if op == "quit":
             GLib.idle_add(Gtk.main_quit)
             return "ok"
+        if op == "play" and len(parts) >= 3:        # play <start-seconds> <path>
+            path = cmd.split(None, 2)[2]
+            idx = next((i for i, m in enumerate(self.items) if m["path"] == path), None)
+            if idx is None or self.player is not None:
+                return "error"
+            self.play(idx, start=float(parts[1]))
+            return self.state()
         if op == "rescan":
             self.rescan()
             return "ok"
