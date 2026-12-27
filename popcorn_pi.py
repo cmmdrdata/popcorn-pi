@@ -247,6 +247,11 @@ def scan(cfg):
                 if ext.lower() not in cfg["extensions"] or re.search(r"\bsample\b", f, re.I):
                     continue
                 p = os.path.join(d, f)
+                # a shortcut (symlink) to a video that is already in a scanned folder
+                # would list the same movie twice, so skip it
+                if os.path.islink(p) and any(os.path.realpath(p).startswith(os.path.realpath(r) + os.sep)
+                                             for r in cfg["folders"]):
+                    continue
                 try:
                     st = os.stat(p)
                 except OSError:
