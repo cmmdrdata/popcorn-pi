@@ -33,6 +33,7 @@ CONFIG = os.path.join(CONFIG_DIR, "config.ini")
 CACHE_DIR = os.path.join(HOME, ".cache", "popcorn-pi")
 LIBRARY_CACHE = os.path.join(CACHE_DIR, "library.json")
 HISTORY = os.path.join(CACHE_DIR, "history.json")
+POSITIONS = os.path.join(CACHE_DIR, "positions.json")
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 SOCK = os.path.join(RUNTIME, "popcorn-pi.sock")
 LOCK = os.path.join(RUNTIME, "popcorn-pi.lock")
@@ -56,6 +57,12 @@ command = vlc --fullscreen --play-and-exit
 # Remote jumps while a movie plays, in seconds: Left/Right and Up/Down.
 jump_small = 10
 jump_big = 60
+
+[playback]
+# When you come back to a movie you stopped part-way: ask, always (resume without asking) or never.
+resume = ask
+# Pause the movie when the TV is turned off (so you can pick up where you left off).
+pause_when_tv_off = yes
 
 [display]
 # Text size: 1.0 is normal for a 1080p TV; try 1.2 if it's hard to read.
@@ -112,6 +119,12 @@ def load_config():
             return False
         raise ValueError(v)
 
+    def resume_mode(v):
+        v = v.strip().lower()
+        if v not in ("ask", "always", "never"):
+            raise ValueError("ask, always or never")
+        return v
+
     def pos_float(v):
         x = float(v)
         if not 0.5 <= x <= 3:
@@ -126,6 +139,8 @@ def load_config():
         "command": get("player", "command", shlex.split),
         "font_scale": get("display", "font_scale", pos_float),
         "reopen": {k: get("reopen", k, yes) for k in ("vnc", "hdmi", "tv_input")},
+        "resume": get("playback", "resume", resume_mode),
+        "pause_tv_off": get("playback", "pause_when_tv_off", yes),
     }
 
 
@@ -282,7 +297,17 @@ import gi  # noqa: E402
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+
+def hms(sec):
+    sec = int(sec)
+    return f"{sec // 3600}:{sec // 60 % 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def finished(pos, length):
+    """Close enough to the end (into the credits) to count as watched."""
+    return length - pos < max(240, 0.04 * length)
 
 KEY_ROWS = ["ABCDEF", "GHIJKL", "MNOPQR", "STUVWX", "YZ0123", "456789"]
 COLS = 6
@@ -306,6 +331,7 @@ treeview.view:selected:focus {{ background-color: #f5c518; color: #111111; }}
 .query {{ font-size: {query}px; font-weight: bold; color: #ffffff; }}
 .brand {{ font-size: {query}px; font-weight: bold; color: #f5c518; }}
 .dim {{ color: #a0a0aa; }}
+.ask {{ background-color: #1d1d25; border: 3px solid #f5c518; border-radius: 16px; padding: 30px; }}
 .dtitle {{ font-size: {dtitle}px; font-weight: bold; }}
 """
 
@@ -315,6 +341,13 @@ class PopcornPi:
         self.cfg = load_config()
         self.items = load_json(LIBRARY_CACHE, [])
         self.history = load_json(HISTORY, [])
+        self.positions = load_json(POSITIONS, {})
+        self._bus = None
+        self.player_bus = None
+        self.playing_path = None
+        self.cur_pos = None
+        self.pos_saved_t = 0.0
+        self.ask_idx = None
         self.index_actors()
         self.mode = "title"          # or "actor"
         self.query = ""
@@ -422,7 +455,31 @@ class PopcornPi:
         self.top_buttons = [self.btn_title, self.btn_actor, self.btn_rescan, self.btn_exit]
 
         body = Gtk.Box(spacing=18)
-        outer.pack_start(body, True, True, 0)
+        overlay = Gtk.Overlay()
+        overlay.add(body)
+        outer.pack_start(overlay, True, True, 0)
+
+        # "resume or start over?" box, shown over everything when needed
+        self.ask_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                               halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.ask_box.get_style_context().add_class("ask")
+        self.ask_label = Gtk.Label(justify=Gtk.Justification.CENTER, wrap=True, max_width_chars=40)
+        self.ask_label.get_style_context().add_class("dtitle")
+        self.ask_box.pack_start(self.ask_label, False, False, 0)
+        abtns = Gtk.Box(spacing=18, halign=Gtk.Align.CENTER)
+        self.btn_resume = self.button("Resume", lambda *_: self.answer(True), "key")
+        self.btn_restart = self.button("Start from the beginning", lambda *_: self.answer(False), "key")
+        abtns.pack_start(self.btn_resume, False, False, 0)
+        abtns.pack_start(self.btn_restart, False, False, 0)
+        self.ask_box.pack_start(abtns, False, False, 0)
+        hint2 = Gtk.Label(label="Back: cancel")
+        hint2.get_style_context().add_class("dim")
+        self.ask_box.pack_start(hint2, False, False, 0)
+        self.ask_box.show_all()
+        self.ask_box.set_no_show_all(True)
+        self.ask_box.hide()
+        overlay.add_overlay(self.ask_box)
+        self.ask_buttons = [self.btn_resume, self.btn_restart]
 
         # on-screen keyboard
         grid = Gtk.Grid(row_spacing=8, column_spacing=8, valign=Gtk.Align.START)
@@ -521,6 +578,9 @@ class PopcornPi:
     def movie_markup(self, m, extra=None, recent=False):
         t = self.esc(m["title"]) + (f" ({m['year']})" if m["year"] else "")
         sub = self.esc(extra) if extra else ""
+        sp = self.positions.get(m["path"])
+        if sp:
+            sub = (sub + "   " if sub else "") + f"resume at {hms(sp['pos'])}"
         tag = "▶ " if recent else ""
         return f"{tag}<b>{t}</b>" + (f"   <span foreground='#a0a0aa'>{sub}</span>" if sub else "")
 
@@ -667,13 +727,22 @@ class PopcornPi:
         else:
             self.play(ref)
 
-    def play(self, idx):
+    def play(self, idx, start=None):
         m = self.items[idx]
         if not os.path.exists(m["path"]):
             self.status.set_text("That file isn't there any more. Try Rescan.")
             return
+        sp = self.positions.get(m["path"])
+        if start is None and sp:
+            if self.cfg["resume"] == "ask":
+                self.ask_resume(idx, sp)
+                return
+            start = sp["pos"] if self.cfg["resume"] == "always" else 0
+        cmd = list(self.cfg["command"])
+        if start and os.path.basename(cmd[0]).startswith(("vlc", "cvlc")):
+            cmd.append(f"--start-time={max(0, int(start) - 5)}")    # back up 5 s for context
         try:
-            self.player = subprocess.Popen(self.cfg["command"] + [m["path"]],
+            self.player = subprocess.Popen(cmd + [m["path"]],
                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, start_new_session=True)
         except OSError as e:
@@ -681,17 +750,128 @@ class PopcornPi:
             return
         self.history = [m["path"]] + [p for p in self.history if p != m["path"]][:29]
         save_json(HISTORY, self.history)
-        log("playing", m["path"])
+        log("playing", m["path"], f"from {hms(start)}" if start else "")
+        self.playing_path, self.player_bus, self.cur_pos = m["path"], None, None
         self.hide_menu()
-        GLib.timeout_add(1000, self.watch_player)
+        GLib.timeout_add(2000, self.watch_player)
 
     def watch_player(self):
         if self.player is not None and self.player.poll() is None:
+            self.track_position()
+            if time.monotonic() - self.pos_saved_t > 10:
+                self.save_position()
             return True
-        self.player = None
+        self.save_position(final=True)
+        self.player = self.player_bus = self.playing_path = self.cur_pos = None
         self.show_menu()
+        self.refresh(keep_cursor=True)
         self.tree.grab_focus()
         return False
+
+    # resume support: VLC's position over MPRIS (session D-Bus)
+    def dbus_call(self, name, path, iface, method, params=None, rtype=None):
+        if self._bus is None:
+            self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        return self._bus.call_sync(name, path, iface, method, params,
+                                   GLib.VariantType(rtype) if rtype else None,
+                                   Gio.DBusCallFlags.NONE, 1000, None).unpack()
+
+    def find_player_bus(self):
+        """The MPRIS name of the VLC this menu started (matched by process id)."""
+        try:
+            names = self.dbus_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                   "org.freedesktop.DBus", "ListNames", None, "(as)")[0]
+            for n in names:
+                if n.startswith("org.mpris.MediaPlayer2.vlc"):
+                    pid = self.dbus_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                         "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+                                         GLib.Variant("(s)", (n,)), "(u)")[0]
+                    if pid == self.player.pid:
+                        return n
+        except GLib.Error:
+            pass
+        return None
+
+    def player_prop(self, name):
+        return self.dbus_call(self.player_bus, "/org/mpris/MediaPlayer2",
+                              "org.freedesktop.DBus.Properties", "Get",
+                              GLib.Variant("(ss)", ("org.mpris.MediaPlayer2.Player", name)),
+                              "(v)")[0]
+
+    def track_position(self):
+        if self.player is None:
+            return
+        if self.player_bus is None:
+            self.player_bus = self.find_player_bus()
+            if self.player_bus is None:
+                return
+        try:
+            pos = self.player_prop("Position") / 1e6
+            length = (self.player_prop("Metadata").get("mpris:length") or 0) / 1e6
+        except (GLib.Error, AttributeError, TypeError):
+            return
+        if length > 0:
+            self.cur_pos = (pos, length)
+
+    def save_position(self, final=False):
+        self.pos_saved_t = time.monotonic()
+        if not self.playing_path or not self.cur_pos:
+            return
+        pos, length = self.cur_pos
+        before = self.positions.get(self.playing_path)
+        if finished(pos, length) or (pos < 60 and final):
+            self.positions.pop(self.playing_path, None)      # watched (or barely started)
+        elif pos >= 60:
+            self.positions[self.playing_path] = {"pos": round(pos), "length": round(length),
+                                                 "t": int(time.time())}
+        if self.positions.get(self.playing_path) != before:
+            save_json(POSITIONS, self.positions)
+            if final:
+                log("position", self.playing_path, hms(pos), "of", hms(length),
+                    "(saved)" if self.playing_path in self.positions else "(cleared)")
+
+    def pause_for_tv_off(self):
+        """TV turned off: pause any VLC and save where the menu's movie was."""
+        try:
+            names = self.dbus_call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                   "org.freedesktop.DBus", "ListNames", None, "(as)")[0]
+            for n in names:
+                if n.startswith("org.mpris.MediaPlayer2.vlc"):
+                    self.dbus_call(n, "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
+                                   "Pause")
+                    log("TV off: paused", n)
+        except GLib.Error as e:
+            log("TV off: pause failed:", e.message)
+        self.track_position()
+        self.save_position()
+
+    def ask_resume(self, idx, sp):
+        m = self.items[idx]
+        self.ask_idx = idx
+        t = m["title"] + (f" ({m['year']})" if m["year"] else "")
+        self.ask_label.set_text(f"{t}\n\nYou stopped at {hms(sp['pos'])} of {hms(sp['length'])}")
+        self.btn_resume.set_label(f"Resume from {hms(sp['pos'])}")
+        self.ask_box.show()
+        self.btn_resume.grab_focus()
+
+    def answer(self, resume):
+        idx, self.ask_idx = self.ask_idx, None
+        self.ask_box.hide()
+        self.tree.grab_focus()
+        if idx is None:
+            return
+        path = self.items[idx]["path"]
+        if resume:
+            self.play(idx, start=self.positions[path]["pos"])
+        else:
+            self.positions.pop(path, None)
+            save_json(POSITIONS, self.positions)
+            self.play(idx, start=0)
+
+    def cancel_ask(self):
+        self.ask_idx = None
+        self.ask_box.hide()
+        self.tree.grab_focus()
 
     def back(self, region):
         if self.sel_actor:
@@ -710,6 +890,8 @@ class PopcornPi:
         (self.last_kb or self.kb_cells[0][0]).grab_focus()
 
     def region(self, w):
+        if w in self.ask_buttons:
+            return "ask"
         if w in self.kb_pos:
             return "kb"
         if w in self.top_buttons:
@@ -748,6 +930,16 @@ class PopcornPi:
                 self.activate_row()
             else:
                 w.clicked()
+            return
+        if reg == "ask" or self.ask_idx is not None:
+            if reg != "ask":
+                self.btn_resume.grab_focus()
+            elif k == "BACK":
+                self.cancel_ask()
+            elif k == "OK":
+                w.clicked()
+            elif k in ("LEFT", "RIGHT", "UP", "DOWN"):
+                self.ask_buttons[1 if k in ("RIGHT", "DOWN") else 0].grab_focus()
             return
         if k == "BACK":
             self.back(reg)
@@ -803,7 +995,15 @@ class PopcornPi:
         nav = {"Up": "UP", "Down": "DOWN", "Left": "LEFT", "Right": "RIGHT",
                "Return": "OK", "KP_Enter": "OK", "space": None}
         if name == "Escape":
-            self.hide_menu()
+            if self.ask_idx is not None:
+                self.cancel_ask()
+            else:
+                self.hide_menu()
+            return True
+        if self.ask_idx is not None and name in ("Up", "Down", "Left", "Right", "Return", "KP_Enter"):
+            self.nav({"Up": "UP", "Down": "DOWN", "Left": "LEFT", "Right": "RIGHT"}.get(name, "OK"))
+            return True
+        if self.ask_idx is not None:
             return True
         if name in ("BackSpace",):
             self.delete_char()
@@ -870,6 +1070,10 @@ class PopcornPi:
         if op == "key" and len(parts) == 2 and parts[1] in ("UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK"):
             if self.visible and self.player is None:
                 self.nav(parts[1])
+            return self.state()
+        if op == "trigger" and len(parts) == 2 and parts[1] == "tv_off":
+            if self.cfg["pause_tv_off"]:
+                self.pause_for_tv_off()
             return self.state()
         if op == "trigger" and len(parts) == 2:
             if self.player is None and self.cfg["reopen"].get(parts[1], False):

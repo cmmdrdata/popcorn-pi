@@ -4,6 +4,8 @@
   * a VNC viewer connects            (wayvnc control socket)     -> "trigger vnc"
   * a screen is plugged into HDMI    (HDMI jack / CEC address)   -> "trigger hdmi"
   * the TV turns on or switches its input to the Pi (HDMI-CEC)   -> "trigger tv_input"
+  * the TV turns off / goes to standby (HDMI-CEC)                -> "trigger tv_off"
+    (the menu pauses the movie and saves its position)
 
 It only sends these one-word requests to the menu's control socket; the menu
 decides what to do (it ignores them while a movie plays, or if that trigger is
@@ -126,6 +128,8 @@ class Watcher:
                         continue
                     if line.startswith("Received from"):
                         msg = s
+                        if re.search(r"\bSTANDBY \(0x36\)", s) and "from TV" in s:
+                            self.trigger("tv_off", "TV going to standby")
                         if "REQUEST_ACTIVE_SOURCE" in s:
                             self.trigger("tv_input", "TV asked for the active source")
                         continue
@@ -157,6 +161,8 @@ class Watcher:
                     on = m.group(1) in ("on", "to-on")
                     if on and was_on is False:
                         self.trigger("tv_input", "TV turned on")
+                    if not on and was_on:
+                        self.trigger("tv_off", "TV turned off")
                     was_on = on
             except (OSError, subprocess.SubprocessError) as ex:
                 log("tv power:", ex)
