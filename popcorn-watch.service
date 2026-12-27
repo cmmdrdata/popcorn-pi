@@ -1,0 +1,11 @@
+[Unit]
+Description=Popcorn Pi watcher: reopen the menu on VNC connect, HDMI plug-in or TV switching to the Pi
+After=wayvnc.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/popcorn-pi/popcorn_watch.py --user @USER@
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

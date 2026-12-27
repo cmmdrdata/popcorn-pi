@@ -1,0 +1,917 @@
+#!/usr/bin/python3 -I
+"""Popcorn Pi: a full-screen home movie menu for the Raspberry Pi.
+
+Browse and search every video under the configured folders by title or by
+actor (from the <video>.actors.txt cast files), using the TV remote, a mouse
+or a keyboard, and play the chosen one in VLC.
+
+    popcorn-pi            start the menu, or bring it back if it's running
+    popcorn-pi --hidden   start it without showing it
+    popcorn-pi --quit     stop a running menu
+
+Settings: ~/.config/popcorn-pi/config.ini (created with defaults on first run).
+It only reads the video folders; it never moves, renames or deletes anything.
+"""
+import configparser
+import fcntl
+import fnmatch
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+APP = "Popcorn Pi"
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(HOME, ".config", "popcorn-pi")
+CONFIG = os.path.join(CONFIG_DIR, "config.ini")
+CACHE_DIR = os.path.join(HOME, ".cache", "popcorn-pi")
+LIBRARY_CACHE = os.path.join(CACHE_DIR, "library.json")
+HISTORY = os.path.join(CACHE_DIR, "history.json")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+SOCK = os.path.join(RUNTIME, "popcorn-pi.sock")
+LOCK = os.path.join(RUNTIME, "popcorn-pi.lock")
+
+DEFAULT_CONFIG = """\
+# Popcorn Pi settings. After editing, press Rescan in the menu (or restart it).
+
+[library]
+# Folders to scan. Separate several with commas, or put one per indented line.
+folders = /buffalo/Videos/
+# Folder names to skip (not case-sensitive; * and ? wildcards work).
+# Hidden folders (names starting with a dot) are always skipped.
+exclude = sample, samples, extras, featurettes, subs, subtitles, backups, lost+found, @eaDir
+# File types that count as videos, and the smallest size (MB) that counts.
+extensions = mkv, mp4, avi, m4v, mov, wmv, mpg, mpeg, ts, webm, flv, divx, vob, 3gp
+min_size_mb = 20
+
+[player]
+# Command that plays a movie; the file path is added at the end.
+command = vlc --fullscreen --play-and-exit
+# Remote jumps while a movie plays, in seconds: Left/Right and Up/Down.
+jump_small = 10
+jump_big = 60
+
+[display]
+# Text size: 1.0 is normal for a 1080p TV; try 1.2 if it's hard to read.
+font_scale = 1.0
+
+[reopen]
+# Bring the menu back (if it was closed to the desktop) when:
+# a VNC viewer connects
+vnc = yes
+# a screen is plugged into HDMI
+hdmi = yes
+# the TV turns on or switches its input to the Pi (HDMI-CEC)
+tv_input = yes
+"""
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------- config
+def _list(v):
+    return [x.strip() for x in re.split(r"[,\n]", v or "") if x.strip()]
+
+
+def load_config():
+    """Read config.ini; any bad or missing value falls back to its default."""
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    if not os.path.exists(CONFIG):
+        with open(CONFIG, "w") as f:
+            f.write(DEFAULT_CONFIG)
+    d = configparser.ConfigParser(interpolation=None)
+    d.read_string(DEFAULT_CONFIG)
+    u = configparser.ConfigParser(interpolation=None)
+    try:
+        u.read(CONFIG)
+    except configparser.Error as e:
+        log("config error, using defaults:", e)
+        u = d
+
+    def get(sec, key, conv):
+        try:
+            return conv(u.get(sec, key))
+        except (configparser.Error, ValueError) as e:
+            if u.has_option(sec, key):
+                log(f"config [{sec}] {key}: bad value ({e}); using default")
+            return conv(d.get(sec, key))
+
+    def yes(v):
+        v = v.strip().lower()
+        if v in ("yes", "true", "on", "1"):
+            return True
+        if v in ("no", "false", "off", "0"):
+            return False
+        raise ValueError(v)
+
+    def pos_float(v):
+        x = float(v)
+        if not 0.5 <= x <= 3:
+            raise ValueError("must be 0.5 to 3")
+        return x
+
+    return {
+        "folders": get("library", "folders", _list),
+        "exclude": [x.lower() for x in get("library", "exclude", _list)],
+        "extensions": {"." + x.lower().lstrip(".") for x in get("library", "extensions", _list)},
+        "min_size": int(get("library", "min_size_mb", float) * 1024 * 1024),
+        "command": get("player", "command", shlex.split),
+        "font_scale": get("display", "font_scale", pos_float),
+        "reopen": {k: get("reopen", k, yes) for k in ("vnc", "hdmi", "tv_input")},
+    }
+
+
+# ------------------------------------------------------------------- library
+JUNK = re.compile(
+    r"\b(2160p|1080p|1080i|720p|576p|480p|360p|4k|uhd|hdr|hdr10|bluray|blu ray|brrip|"
+    r"bdrip|webrip|web dl|webdl|hdrip|dvdrip|dvdscr|hdtv|pdtv|tvrip|vhsrip|"
+    r"remux|x264|x265|h264|h 264|h265|h 265|hevc|xvid|divx|10bit|8bit|aac|aac2|aac5|"
+    r"ac3|dts|dd5|ddp5|truehd|atmos|6ch|2ch|yify|yts|rarbg|galaxyrg|"
+    r"proper|repack|internal|dual audio)\b", re.I)
+YEAR = re.compile(r"(?<!\d)(19[2-9]\d|20[0-4]\d)(?!\d)")
+EPISODE = re.compile(r"\b[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})\b|\b(\d{1,2})x(\d{2})\b")
+
+
+def key(s):
+    """Loose form for matching: no accents, lower case, letters/digits only."""
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]+", " ", s.lower().replace("&", " and ")).strip()
+
+
+def sort_key(title):
+    k = re.sub(r"^\d{1,3} (?=[a-z])", "", key(title))     # "01-Dr No" sorts as "dr no"
+    return re.sub(r"^(the|a|an) ", "", k)
+
+
+def tidy(s):
+    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", s)
+    s = re.sub(r"\s*-\s*$|^\s*-\s*", "", s)
+    return re.sub(r"\s+", " ", s).strip(" -([,.")
+
+
+def display_title(stem):
+    """'Rear.Window.1954.1080p.BluRay.x265'      -> ('Rear Window', 1954)
+       'Fraggle Rock S01 E21 - Gobo's Discovery' -> ("Fraggle Rock S01E21 - Gobo's Discovery", None)
+       '20160301_174645'                         -> ('20160301_174645', None)"""
+    s = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", stem)
+    if not re.search(r"[A-Za-z]", s):            # camera files like 20160301_174645
+        return stem, None
+    s = re.sub(r"[._]+", " ", s)
+    m = EPISODE.search(s)
+    if m:
+        season, ep = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        show, rest = tidy(YEAR.sub(" ", s[:m.start()])), s[m.end():]
+        j = JUNK.search(rest)
+        rest = tidy(rest[:j.start()] if j else rest)
+        t = f"{show} S{int(season):02d}E{int(ep):02d}".strip()
+        return (t + (f" - {rest}" if rest else "")) or stem, None
+    year = None
+    lead = re.match(r"\s*(19[2-9]\d|20[0-4]\d)\s+-\s+", s)
+    if lead:
+        year, s = int(lead.group(1)), s[lead.end():]
+    else:
+        for y in reversed(list(YEAR.finditer(s))):
+            if y.start() > 0:
+                year, s = int(y.group(1)), s[:y.start()]
+                break
+    j = JUNK.search(s)
+    if j and j.start() > 0:
+        s = s[:j.start()]
+    return tidy(s) or stem, year
+
+
+def read_actors_txt(path):
+    cast = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                m = re.match(r"(.+?) \(as (.*)\)$", line)
+                cast.append([m.group(1), m.group(2)] if m else [line, ""])
+    except OSError:
+        pass
+    return cast
+
+
+def read_actor_xml(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return []
+    names = re.findall(r"<name>\s*([^<]+?)\s*</name>", text) or \
+        re.findall(r"<actor>\s*([^<]+?)\s*</actor>", text)
+    return [[n, ""] for n in names]
+
+
+def scan(cfg):
+    items = []
+    for root in cfg["folders"]:
+        if not os.path.isdir(root):
+            log("folder not found:", root)
+            continue
+        for d, dirs, files in os.walk(root, onerror=lambda e: None):
+            dirs[:] = sorted(x for x in dirs if not x.startswith(".")
+                             and not any(fnmatch.fnmatch(x.lower(), p) for p in cfg["exclude"]))
+            names = set(files)
+            folder_cast = read_actor_xml(os.path.join(d, "actor.xml")) if "actor.xml" in names else []
+            for f in files:
+                stem, ext = os.path.splitext(f)
+                if ext.lower() not in cfg["extensions"] or re.search(r"\bsample\b", f, re.I):
+                    continue
+                p = os.path.join(d, f)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if st.st_size < cfg["min_size"]:
+                    continue
+                cast = (read_actors_txt(os.path.join(d, stem + ".actors.txt"))
+                        if stem + ".actors.txt" in names else folder_cast)
+                title, year = display_title(stem)
+                if year is None:            # "A Christmas Story (1983)/A Christmas Story.mp4"
+                    ft, fy = display_title(os.path.basename(d))
+                    if fy and key(title).startswith(key(ft)):
+                        year = fy
+                items.append({"path": p, "title": title, "year": year, "size": st.st_size,
+                              "cast": cast, "root": root})
+    items.sort(key=lambda m: (sort_key(m["title"]), m["year"] or 0, m["path"]))
+    return items
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------- single instance
+def send(cmd, timeout=2.0):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(SOCK)
+        s.sendall((cmd + "\n").encode())
+        return s.recv(256).decode().strip()
+    finally:
+        s.close()
+
+
+# ===================================================================== GUI
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+
+KEY_ROWS = ["ABCDEF", "GHIJKL", "MNOPQR", "STUVWX", "YZ0123", "456789"]
+COLS = 6
+
+CSS = """
+window, .pp {{ background-color: #101014; color: #eeeeee; }}
+* {{ font-size: {base}px; }}
+button {{ background-image: none; background-color: #26262e; color: #eeeeee;
+         border: 3px solid #3a3a46; border-radius: 10px; padding: 4px 10px; box-shadow: none; }}
+button label {{ color: #eeeeee; }}
+button:hover {{ background-color: #34343f; }}
+button:focus {{ background-color: #f5c518; border-color: #ffffff; }}
+button:focus label {{ color: #111111; }}
+button.mode-on {{ border-color: #f5c518; }}
+button.key {{ font-size: {key}px; min-width: {keyw}px; min-height: {keyh}px; }}
+button.key label {{ font-size: {key}px; font-weight: bold; }}
+button.cast {{ padding: 6px 10px; }}
+treeview.view {{ background-color: #17171d; color: #eeeeee; }}
+treeview.view:selected {{ background-color: #3a3a46; color: #ffffff; }}
+treeview.view:selected:focus {{ background-color: #f5c518; color: #111111; }}
+.query {{ font-size: {query}px; font-weight: bold; color: #ffffff; }}
+.brand {{ font-size: {query}px; font-weight: bold; color: #f5c518; }}
+.dim {{ color: #a0a0aa; }}
+.dtitle {{ font-size: {dtitle}px; font-weight: bold; }}
+"""
+
+
+class PopcornPi:
+    def __init__(self, start_hidden=False):
+        self.cfg = load_config()
+        self.items = load_json(LIBRARY_CACHE, [])
+        self.history = load_json(HISTORY, [])
+        self.index_actors()
+        self.mode = "title"          # or "actor"
+        self.query = ""
+        self.sel_actor = None        # actor key while showing that actor's movies
+        self.saved_query = ""
+        self.rows = []               # what each list row is: ("movie", idx, extra) / ("actor", key, None)
+        self.player = None
+        self.visible = False
+        self.scanning = False
+        self.last_kb = None
+        self.move_t, self.move_n = 0.0, 0
+        self.build()
+        self.start_server()
+        self.refresh()
+        if not start_hidden:
+            self.show_menu()
+        self.rescan()
+
+    # ------------------------------------------------------------- data
+    def index_actors(self):
+        self.actors = {}
+        for i, m in enumerate(self.items):
+            m["_key"] = " " + key(m["title"] + " " + str(m["year"] or "")) + " "
+            seen = set()
+            for name, char in m["cast"]:
+                k = key(name)
+                if not k or k in seen:
+                    continue
+                seen.add(k)
+                a = self.actors.setdefault(k, {"name": name, "movies": []})
+                a["movies"].append((i, char))
+        self.actor_keys = sorted(self.actors)
+
+    def rescan(self, *_):
+        if self.scanning:
+            return
+        self.scanning = True
+        self.cfg = load_config()
+        self.status.set_text("Scanning for movies…")
+        cfg = dict(self.cfg)
+
+        def work():
+            try:
+                items = scan(cfg)
+            except Exception as e:  # never take the menu down over a scan problem
+                log("scan failed:", e)
+                items = None
+            GLib.idle_add(self.scan_done, items)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def scan_done(self, items):
+        self.scanning = False
+        if items is not None:
+            self.items = items
+            save_json(LIBRARY_CACHE, [{k: v for k, v in m.items() if not k.startswith("_")}
+                                      for m in items])
+            self.index_actors()
+            if self.sel_actor and self.sel_actor not in self.actors:
+                self.sel_actor = None
+            self.refresh(keep_cursor=True)
+        return False
+
+    # ------------------------------------------------------------- window
+    def build(self):
+        base = int(22 * self.cfg["font_scale"])
+        css = CSS.format(base=base, key=int(base * 1.35), keyw=int(base * 3.0),
+                         keyh=int(base * 2.6), query=int(base * 1.5), dtitle=int(base * 1.3))
+        prov = Gtk.CssProvider()
+        prov.load_from_data(css.encode())
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            settings.set_property("gtk-application-prefer-dark-theme", True)
+
+        self.win = Gtk.Window(title=APP)
+        self.win.get_style_context().add_class("pp")
+        self.win.set_default_size(1920, 1080)
+        self.win.connect("delete-event", lambda *a: (self.hide_menu(), True)[1])
+        self.win.connect("key-press-event", self.on_key)
+        self.win.set_property("focus-visible", True)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
+        self.win.add(outer)
+
+        # top bar: brand, mode toggles, query, rescan, exit
+        top = Gtk.Box(spacing=12)
+        outer.pack_start(top, False, False, 0)
+        brand = Gtk.Label(label=APP)
+        brand.get_style_context().add_class("brand")
+        top.pack_start(brand, False, False, 6)
+        self.btn_title = self.button("Title", lambda *_: self.set_mode("title"))
+        self.btn_actor = self.button("Actor", lambda *_: self.set_mode("actor"))
+        top.pack_start(self.btn_title, False, False, 0)
+        top.pack_start(self.btn_actor, False, False, 0)
+        self.qlabel = Gtk.Label(xalign=0)
+        self.qlabel.get_style_context().add_class("query")
+        self.qlabel.set_ellipsize(Pango.EllipsizeMode.START)
+        top.pack_start(self.qlabel, True, True, 12)
+        self.btn_rescan = self.button("Rescan", self.rescan)
+        self.btn_exit = self.button("Exit to desktop", lambda *_: self.hide_menu())
+        top.pack_end(self.btn_exit, False, False, 0)
+        top.pack_end(self.btn_rescan, False, False, 0)
+        self.top_buttons = [self.btn_title, self.btn_actor, self.btn_rescan, self.btn_exit]
+
+        body = Gtk.Box(spacing=18)
+        outer.pack_start(body, True, True, 0)
+
+        # on-screen keyboard
+        grid = Gtk.Grid(row_spacing=8, column_spacing=8, valign=Gtk.Align.START)
+        self.kb_cells = []
+        self.kb_pos = {}
+        for r, row in enumerate(KEY_ROWS):
+            cells = []
+            for c, ch in enumerate(row):
+                b = self.button(ch, lambda _b, ch=ch: self.type_char(ch), "key")
+                grid.attach(b, c, r, 1, 1)
+                cells.append(b)
+            self.kb_cells.append(cells)
+        last = []
+        for label, fn in (("Space", lambda *_: self.type_char(" ")),
+                          ("⌫ Del", lambda *_: self.delete_char()),
+                          ("Clear", lambda *_: self.clear_query())):
+            b = self.button(label, fn, "key")
+            grid.attach(b, len(last), len(KEY_ROWS), 2, 1)
+            last += [b, b]
+        self.kb_cells.append(last)
+        for r, cells in enumerate(self.kb_cells):
+            for c, b in enumerate(cells):
+                self.kb_pos.setdefault(b, (r, c))
+        hint = Gtk.Label(label="OK: type or play\nBack: delete / go back\n→ from keys: the list",
+                         xalign=0, margin_top=14)
+        hint.get_style_context().add_class("dim")
+        kbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        kbox.pack_start(grid, False, False, 0)
+        kbox.pack_start(hint, False, False, 0)
+        self.status = Gtk.Label(xalign=0, margin_top=10)
+        self.status.get_style_context().add_class("dim")
+        self.status.set_line_wrap(True)
+        kbox.pack_start(self.status, False, False, 0)
+        body.pack_start(kbox, False, False, 0)
+
+        # results list
+        self.store = Gtk.ListStore(str)
+        self.tree = Gtk.TreeView(model=self.store, headers_visible=False, enable_search=False)
+        cell = Gtk.CellRendererText(ypad=int(base * 0.35), xpad=10,
+                                    ellipsize=Pango.EllipsizeMode.END)
+        self.tree.append_column(Gtk.TreeViewColumn("", cell, markup=0))
+        self.tree.connect("cursor-changed", lambda *_: self.update_details())
+        self.tree.connect("row-activated", lambda *_: self.activate_row())
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.add(self.tree)
+        body.pack_start(sw, True, True, 0)
+
+        # details panel
+        dbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        dbox.set_size_request(int(base * 20), -1)
+        dbox.set_hexpand(False)
+        dchars = 34
+        self.d_title = Gtk.Label(xalign=0, wrap=True, max_width_chars=dchars)
+        self.d_title.get_style_context().add_class("dtitle")
+        self.d_info = Gtk.Label(xalign=0, wrap=True, max_width_chars=dchars)
+        self.d_info.get_style_context().add_class("dim")
+        self.d_info.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+        self.cast_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        dbox.pack_start(self.d_title, False, False, 0)
+        dbox.pack_start(self.d_info, False, False, 0)
+        dsw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        dsw.add(self.cast_box)
+        dbox.pack_start(dsw, True, True, 0)
+        body.pack_start(dbox, False, False, 0)
+        self.cast_buttons = []
+
+        outer.show_all()
+
+    def button(self, label, fn, cls=None):
+        b = Gtk.Button(label=label)
+        b.set_can_focus(True)
+        b.connect("clicked", fn)
+        if cls:
+            b.get_style_context().add_class(cls)
+        return b
+
+    def show_menu(self):
+        if self.player is not None:
+            return
+        self.win.show()
+        self.win.fullscreen()
+        self.win.present()
+        self.visible = True
+        if self.region(self.win.get_focus()) is None or not getattr(self, "_shown", False):
+            self._shown = True
+            self.focus_kb()
+
+    def hide_menu(self):
+        self.win.hide()
+        self.visible = False
+
+    # ------------------------------------------------------------- list
+    def esc(self, s):
+        return GLib.markup_escape_text(s)
+
+    def movie_markup(self, m, extra=None, recent=False):
+        t = self.esc(m["title"]) + (f" ({m['year']})" if m["year"] else "")
+        sub = self.esc(extra) if extra else ""
+        tag = "▶ " if recent else ""
+        return f"{tag}<b>{t}</b>" + (f"   <span foreground='#a0a0aa'>{sub}</span>" if sub else "")
+
+    def refresh(self, keep_cursor=False):
+        old = self.current_row() if keep_cursor else None
+        rows = []
+        if self.mode == "title":
+            toks = key(self.query).split()
+            if not toks:
+                pos = {m["path"]: i for i, m in enumerate(self.items)}
+                recent = [pos[p] for p in self.history if p in pos][:10]
+                rows += [("movie", i, "recent") for i in recent]
+                rows += [("movie", i, None) for i in range(len(self.items)) if i not in recent]
+            else:
+                rows = [("movie", i, None) for i, m in enumerate(self.items)
+                        if all(t in m["_key"] for t in toks)]
+            n = sum(1 for r in rows if r[2] != "recent")
+            self.qlabel.set_text(f"Search titles: {self.query}▏")
+            self.status.set_text(f"{n} of {len(self.items)} videos"
+                                 + ("  (scanning…)" if self.scanning else ""))
+        elif self.sel_actor:
+            a = self.actors[self.sel_actor]
+            ms = sorted(a["movies"], key=lambda x: (-(self.items[x[0]]["year"] or 0),
+                                                     sort_key(self.items[x[0]]["title"])))
+            rows = [("movie", i, f"as {c}" if c else None) for i, c in ms]
+            self.qlabel.set_text(f"Movies with {a['name']}")
+            self.status.set_text(f"{len(rows)} videos · Back: actor list")
+        else:
+            toks = key(self.query).split()
+            if toks:
+                def hit(k):
+                    words = k.split()
+                    return all(any(w.startswith(t) for w in words) for t in toks)
+                ks = [k for k in self.actor_keys if hit(k)]
+                ks.sort(key=lambda k: (-len(self.actors[k]["movies"]), k))
+                rows = [("actor", k, None) for k in ks[:300]]
+                self.status.set_text(f"{len(ks)} actors match")
+            else:
+                self.status.set_text(f"Type part of a name · {len(self.actors)} actors")
+            self.qlabel.set_text(f"Search actors: {self.query}▏")
+        self.rows = rows
+        self.tree.set_model(None)
+        self.store.clear()
+        for kind, ref, extra in rows:
+            if kind == "movie":
+                m = self.items[ref]
+                self.store.append([self.movie_markup(m, None if extra == "recent" else extra,
+                                                     extra == "recent")])
+            else:
+                a = self.actors[ref]
+                n = len(a["movies"])
+                self.store.append([f"<b>{self.esc(a['name'])}</b>   <span foreground='#a0a0aa'>"
+                                   f"{n} video{'s' if n != 1 else ''}</span>"])
+        self.tree.set_model(self.store)
+        for b, on in ((self.btn_title, self.mode == "title"), (self.btn_actor, self.mode == "actor")):
+            (b.get_style_context().add_class if on else b.get_style_context().remove_class)("mode-on")
+        idx = 0
+        if old is not None and old in rows:
+            idx = rows.index(old)
+        if rows:
+            self.tree.set_cursor(Gtk.TreePath(idx), None, False)
+            self.tree.scroll_to_cell(Gtk.TreePath(idx), None, True, 0.3, 0)
+        self.update_details()
+
+    def cursor_index(self):
+        path, _ = self.tree.get_cursor()
+        return path.get_indices()[0] if path is not None else None
+
+    def current_row(self):
+        i = self.cursor_index()
+        return self.rows[i] if i is not None and i < len(self.rows) else None
+
+    def update_details(self):
+        for b in self.cast_buttons:
+            self.cast_box.remove(b)
+        self.cast_buttons = []
+        row = self.current_row()
+        if row is None:
+            self.d_title.set_text("No matches" if (self.query or self.sel_actor) else "")
+            self.d_info.set_text("")
+            return
+        kind, ref, _ = row
+        if kind == "movie":
+            m = self.items[ref]
+            self.d_title.set_text(m["title"] + (f" ({m['year']})" if m["year"] else ""))
+            rel = os.path.relpath(os.path.dirname(m["path"]), m.get("root") or "/")
+            gb = m["size"] / 1024 ** 3
+            size = f"{gb:.1f} GB" if gb >= 1 else f"{m['size'] / 1024 ** 2:.0f} MB"
+            self.d_info.set_text(f"{'' if rel == '.' else rel + chr(10)}{size}"
+                                 + ("" if m["cast"] else "\nNo cast list"))
+            for name, char in m["cast"][:15]:
+                b = self.button(name + (f"  ·  {char}" if char else ""),
+                                lambda _b, n=name: self.show_actor(key(n)), "cast")
+                b.get_child().set_xalign(0)
+                b.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+                self.cast_box.pack_start(b, False, False, 0)
+                self.cast_buttons.append(b)
+            self.cast_box.show_all()
+        else:
+            a = self.actors[ref]
+            self.d_title.set_text(a["name"])
+            titles = [self.items[i]["title"] for i, _ in a["movies"][:8]]
+            self.d_info.set_text(f"{len(a['movies'])} videos\n\n" + "\n".join(titles)
+                                 + ("\n…" if len(a["movies"]) > 8 else "") + "\n\nOK: show them")
+
+    # ------------------------------------------------------------- actions
+    def set_mode(self, mode):
+        self.mode, self.sel_actor, self.query = mode, None, ""
+        self.refresh()
+
+    def type_char(self, ch):
+        if self.sel_actor:
+            self.sel_actor, self.query = None, self.saved_query
+        if ch == " " and (not self.query or self.query.endswith(" ")):
+            return
+        self.query += ch.lower() if ch.isalpha() else ch
+        self.refresh()
+
+    def delete_char(self):
+        if self.query:
+            self.query = self.query[:-1]
+            self.refresh()
+
+    def clear_query(self):
+        self.query, self.sel_actor = "", None
+        self.refresh()
+
+    def show_actor(self, k):
+        if k not in self.actors:
+            return
+        if not self.sel_actor:
+            self.saved_query = self.query if self.mode == "actor" else ""
+        self.mode, self.sel_actor = "actor", k
+        self.refresh()
+        self.tree.grab_focus()
+
+    def activate_row(self):
+        row = self.current_row()
+        if row is None:
+            return
+        kind, ref, _ = row
+        if kind == "actor":
+            self.show_actor(ref)
+        else:
+            self.play(ref)
+
+    def play(self, idx):
+        m = self.items[idx]
+        if not os.path.exists(m["path"]):
+            self.status.set_text("That file isn't there any more. Try Rescan.")
+            return
+        try:
+            self.player = subprocess.Popen(self.cfg["command"] + [m["path"]],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            self.status.set_text(f"Couldn't start the player: {e}")
+            return
+        self.history = [m["path"]] + [p for p in self.history if p != m["path"]][:29]
+        save_json(HISTORY, self.history)
+        log("playing", m["path"])
+        self.hide_menu()
+        GLib.timeout_add(1000, self.watch_player)
+
+    def watch_player(self):
+        if self.player is not None and self.player.poll() is None:
+            return True
+        self.player = None
+        self.show_menu()
+        self.tree.grab_focus()
+        return False
+
+    def back(self, region):
+        if self.sel_actor:
+            self.sel_actor, self.query = None, self.saved_query
+            self.refresh()
+            self.tree.grab_focus()
+        elif region == "cast":
+            self.tree.grab_focus()
+        elif region != "kb":
+            self.focus_kb()
+        elif self.query:
+            self.delete_char()
+
+    # ------------------------------------------------------------- navigation
+    def focus_kb(self):
+        (self.last_kb or self.kb_cells[0][0]).grab_focus()
+
+    def region(self, w):
+        if w in self.kb_pos:
+            return "kb"
+        if w in self.top_buttons:
+            return "top"
+        if w is self.tree:
+            return "list"
+        if w in self.cast_buttons:
+            return "cast"
+        return None
+
+    def move_list(self, step):
+        n = len(self.rows)
+        if not n:
+            return False
+        now = time.monotonic()
+        self.move_n = self.move_n + 1 if now - self.move_t < 0.6 else 0
+        self.move_t = now
+        fast = 1 if self.move_n < 3 else min(10, 2 ** (self.move_n - 2))
+        i = self.cursor_index() or 0
+        j = i + step * fast
+        if j < 0:
+            return False
+        j = min(j, n - 1)
+        self.tree.set_cursor(Gtk.TreePath(j), None, False)
+        self.tree.scroll_to_cell(Gtk.TreePath(j), None, False, 0, 0)
+        return True
+
+    def nav(self, k):
+        w = self.win.get_focus()
+        reg = self.region(w)
+        if reg is None:
+            self.focus_kb()
+            return
+        if k == "OK":
+            if reg == "list":
+                self.activate_row()
+            else:
+                w.clicked()
+            return
+        if k == "BACK":
+            self.back(reg)
+            return
+        if reg == "kb":
+            r, c = self.kb_pos[w]
+            dr, dc = {"UP": (-1, 0), "DOWN": (1, 0), "LEFT": (0, -1), "RIGHT": (0, 1)}[k]
+            if dr:
+                if r + dr < 0:
+                    self.top_buttons[min(c * len(self.top_buttons) // COLS,
+                                         len(self.top_buttons) - 1)].grab_focus()
+                    return
+                r = min(r + dr, len(self.kb_cells) - 1)
+            else:
+                while 0 <= c + dc < COLS and self.kb_cells[r][c + dc] is w:
+                    c += dc
+                if not 0 <= c + dc < COLS:
+                    if dc > 0:
+                        self.last_kb = w
+                        self.tree.grab_focus()
+                    return
+                c += dc
+            nb = self.kb_cells[r][c]
+            self.last_kb = nb
+            nb.grab_focus()
+        elif reg == "top":
+            i = self.top_buttons.index(w)
+            if k == "DOWN":
+                self.focus_kb()
+            elif k in ("LEFT", "RIGHT"):
+                i = max(0, min(len(self.top_buttons) - 1, i + (1 if k == "RIGHT" else -1)))
+                self.top_buttons[i].grab_focus()
+        elif reg == "list":
+            if k in ("UP", "DOWN"):
+                if not self.move_list(-1 if k == "UP" else 1) and k == "UP":
+                    self.btn_actor.grab_focus()
+            elif k == "LEFT":
+                self.focus_kb()
+            elif k == "RIGHT" and self.cast_buttons:
+                self.cast_buttons[0].grab_focus()
+        elif reg == "cast":
+            i = self.cast_buttons.index(w)
+            if k == "LEFT":
+                self.tree.grab_focus()
+            elif k in ("UP", "DOWN"):
+                i += -1 if k == "UP" else 1
+                if 0 <= i < len(self.cast_buttons):
+                    self.cast_buttons[i].grab_focus()
+
+    def on_key(self, _w, ev):
+        name = Gdk.keyval_name(ev.keyval) or ""
+        ctrl = ev.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK)
+        nav = {"Up": "UP", "Down": "DOWN", "Left": "LEFT", "Right": "RIGHT",
+               "Return": "OK", "KP_Enter": "OK", "space": None}
+        if name == "Escape":
+            self.hide_menu()
+            return True
+        if name in ("BackSpace",):
+            self.delete_char()
+            return True
+        if name in ("Page_Up", "Page_Down") and self.region(self.win.get_focus()) == "list":
+            for _ in range(10):
+                self.move_t = 0
+                self.move_list(-1 if name == "Page_Up" else 1)
+            return True
+        if name in nav and nav[name]:
+            self.nav(nav[name])
+            return True
+        ch = chr(Gdk.keyval_to_unicode(ev.keyval) or 0)
+        if not ctrl and ch and (ch.isalnum() or ch in " '-&.,:!?"):
+            self.type_char(ch)
+            return True
+        return False
+
+    # ------------------------------------------------------------- control socket
+    def start_server(self):
+        try:
+            os.unlink(SOCK)
+        except FileNotFoundError:
+            pass
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(SOCK)
+        os.chmod(SOCK, 0o600)
+        self.srv.listen(8)
+        GLib.io_add_watch(self.srv.fileno(), GLib.IO_IN, self.on_conn)
+
+    def on_conn(self, *_):
+        try:
+            c, _ = self.srv.accept()
+            c.settimeout(1)
+            cmd = c.recv(256).decode(errors="replace").strip()
+            c.sendall((self.command(cmd) + "\n").encode())
+            c.close()
+        except OSError:
+            pass
+        return True
+
+    def state(self):
+        return "playing" if self.player is not None else ("visible" if self.visible else "hidden")
+
+    def command(self, cmd):
+        parts = cmd.split()
+        if not parts:
+            return "error"
+        op = parts[0]
+        if op == "status":
+            return self.state()
+        if op == "show":
+            self.show_menu()
+            return self.state()
+        if op == "hide":
+            self.hide_menu()
+            return self.state()
+        if op == "quit":
+            GLib.idle_add(Gtk.main_quit)
+            return "ok"
+        if op == "rescan":
+            self.rescan()
+            return "ok"
+        if op == "key" and len(parts) == 2 and parts[1] in ("UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK"):
+            if self.visible and self.player is None:
+                self.nav(parts[1])
+            return self.state()
+        if op == "trigger" and len(parts) == 2:
+            if self.player is None and self.cfg["reopen"].get(parts[1], False):
+                log("reopen:", parts[1])
+                if self.visible:
+                    self.win.present()
+                else:
+                    self.show_menu()
+            return self.state()
+        return "error"
+
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__)
+        return 0
+    os.makedirs(RUNTIME, exist_ok=True)
+    lockf = open(LOCK, "w")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        # already running: hand the request to it
+        for _ in range(10):
+            try:
+                print(send("quit" if "--quit" in args else ("status" if "--hidden" in args else "show")))
+                return 0
+            except OSError:
+                time.sleep(0.5)
+        print("Popcorn Pi is starting up; try again in a moment.", file=sys.stderr)
+        return 1
+    if "--quit" in args:
+        print("not running")
+        return 0
+    PopcornPi(start_hidden="--hidden" in args)
+    Gtk.main()
+    try:
+        os.unlink(SOCK)
+    except OSError:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

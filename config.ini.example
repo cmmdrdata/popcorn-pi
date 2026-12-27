@@ -1,0 +1,31 @@
+# Popcorn Pi settings. After editing, press Rescan in the menu (or restart it).
+
+[library]
+# Folders to scan. Separate several with commas, or put one per indented line.
+folders = /buffalo/Videos/
+# Folder names to skip (not case-sensitive; * and ? wildcards work).
+# Hidden folders (names starting with a dot) are always skipped.
+exclude = sample, samples, extras, featurettes, subs, subtitles, backups, lost+found, @eaDir
+# File types that count as videos, and the smallest size (MB) that counts.
+extensions = mkv, mp4, avi, m4v, mov, wmv, mpg, mpeg, ts, webm, flv, divx, vob, 3gp
+min_size_mb = 20
+
+[player]
+# Command that plays a movie; the file path is added at the end.
+command = vlc --fullscreen --play-and-exit
+# Remote jumps while a movie plays, in seconds: Left/Right and Up/Down.
+jump_small = 10
+jump_big = 60
+
+[display]
+# Text size: 1.0 is normal for a 1080p TV; try 1.2 if it's hard to read.
+font_scale = 1.0
+
+[reopen]
+# Bring the menu back (if it was closed to the desktop) when:
+# a VNC viewer connects
+vnc = yes
+# a screen is plugged into HDMI
+hdmi = yes
+# the TV turns on or switches its input to the Pi (HDMI-CEC)
+tv_input = yes
