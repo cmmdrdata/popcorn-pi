@@ -437,10 +437,10 @@ class PopcornPi:
     def __init__(self, start_hidden=False):
         self.cfg = load_config()
         self.items = load_json(LIBRARY_CACHE, [])
-        self.store = Store()
-        self.history = self.store.history()
-        self.positions = self.store.positions()
-        self.watched = self.store.info()
+        self.db = Store()
+        self.history = self.db.history()
+        self.positions = self.db.positions()
+        self.watched = self.db.info()
         self.watch_id = None
         self._bus = None
         self.player_bus = None
@@ -857,9 +857,9 @@ class PopcornPi:
         except OSError as e:
             self.status.set_text(f"Couldn't start the player: {e}")
             return
-        self.watch_id = self.store.start_watch(m["path"], start)
-        self.history = self.store.history()
-        self.watched = self.store.info()
+        self.watch_id = self.db.start_watch(m["path"], start)
+        self.history = self.db.history()
+        self.watched = self.db.info()
         log("playing", m["path"], f"from {hms(start)}" if start else "")
         self.playing_path, self.player_bus, self.cur_pos = m["path"], None, None
         self.hide_menu()
@@ -936,10 +936,10 @@ class PopcornPi:
                                                  "t": int(time.time())}
         after = self.positions.get(self.playing_path)
         if after != before:
-            self.store.set_position(self.playing_path, after and after["pos"],
+            self.db.set_position(self.playing_path, after and after["pos"],
                                     (after or {}).get("length", length))
         if final and self.watch_id:
-            self.store.end_watch(self.watch_id, pos, length, finished(pos, length))
+            self.db.end_watch(self.watch_id, pos, length, finished(pos, length))
             self.watch_id = None
         if after != before:
             if final:
@@ -981,7 +981,7 @@ class PopcornPi:
             self.play(idx, start=self.positions[path]["pos"])
         else:
             self.positions.pop(path, None)
-            self.store.set_position(path, None, None)
+            self.db.set_position(path, None, None)
             self.play(idx, start=0)
 
     def cancel_ask(self):
