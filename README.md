@@ -42,6 +42,20 @@ Each trigger can be turned off in the config. Nothing pops up while a movie is p
 `/buffalo/Videos/`), folders to skip, file types, minimum size, player command, remote jump times,
 text size and the reopen triggers. Press **Rescan** in the menu after editing.
 
+## Watch history and resume
+
+Every time you play something from the menu it records the date, time and position in a small
+SQLite database, `~/.local/share/popcorn-pi/popcorn.db`:
+
+- `movies`: one row per video: when it was last watched, how many times, and where you stopped.
+- `watches`: one row per viewing: start and end time, start and end position, whether you finished.
+
+Stop part-way (Back, closing VLC, or turning the TV off, which pauses the movie) and the next time
+you pick it the menu asks **Resume from …** or **Start from the beginning**. The details panel shows
+when you last watched it; recently watched movies are at the top of the list.
+Look at it with e.g. `sqlite3 ~/.local/share/popcorn-pi/popcorn.db "select * from watches"`
+(`sudo apt install sqlite3` for the command-line tool).
+
 ## Turning it off
 
 - Stop autostart: `rm ~/.config/autostart/popcorn-pi.desktop`

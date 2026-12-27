@@ -20,6 +20,7 @@ import os
 import re
 import shlex
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -33,7 +34,8 @@ CONFIG = os.path.join(CONFIG_DIR, "config.ini")
 CACHE_DIR = os.path.join(HOME, ".cache", "popcorn-pi")
 LIBRARY_CACHE = os.path.join(CACHE_DIR, "library.json")
 HISTORY = os.path.join(CACHE_DIR, "history.json")
-POSITIONS = os.path.join(CACHE_DIR, "positions.json")
+POSITIONS = os.path.join(CACHE_DIR, "positions.json")     # old JSON files, moved into DB
+DB = os.path.join(HOME, ".local", "share", "popcorn-pi", "popcorn.db")
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 SOCK = os.path.join(RUNTIME, "popcorn-pi.sock")
 LOCK = os.path.join(RUNTIME, "popcorn-pi.lock")
@@ -280,6 +282,96 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+# ------------------------------------------------------------------- database
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS movies (
+    path         TEXT PRIMARY KEY,
+    last_watched INTEGER,            -- unix time the movie was last started
+    watch_count  INTEGER NOT NULL DEFAULT 0,
+    resume_pos   INTEGER,            -- seconds; NULL = nothing to resume
+    length       INTEGER,            -- seconds
+    pos_updated  INTEGER
+);
+CREATE TABLE IF NOT EXISTS watches (  -- one row each time a movie is played
+    id        INTEGER PRIMARY KEY,
+    path      TEXT NOT NULL,
+    started   INTEGER NOT NULL,
+    ended     INTEGER,
+    start_pos INTEGER,
+    end_pos   INTEGER,
+    length    INTEGER,
+    finished  INTEGER                -- 1 = watched to the end (credits)
+);
+CREATE INDEX IF NOT EXISTS watches_path ON watches(path);
+"""
+
+
+class Store:
+    """Watch history and resume positions in SQLite (~/.local/share/popcorn-pi/popcorn.db)."""
+
+    def __init__(self, path=DB):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.db = sqlite3.connect(path, isolation_level=None, timeout=5)
+        self.db.executescript(SCHEMA)
+        self.migrate()
+
+    def migrate(self):
+        """One-time import of the older history.json / positions.json files."""
+        if self.db.execute("SELECT count(*) FROM movies").fetchone()[0]:
+            return
+        hist, pos = load_json(HISTORY, []), load_json(POSITIONS, {})
+        if not hist and not pos:
+            return
+        base = int(os.path.getmtime(HISTORY)) if os.path.exists(HISTORY) else int(time.time())
+        for i, path in enumerate(hist):
+            self.db.execute("INSERT OR IGNORE INTO movies(path, last_watched, watch_count) "
+                            "VALUES (?, ?, 1)", (path, base - i))
+        for path, v in pos.items():
+            self.db.execute("INSERT INTO movies(path, last_watched, watch_count) VALUES (?, ?, 1) "
+                            "ON CONFLICT(path) DO NOTHING", (path, v.get("t")))
+            self.db.execute("UPDATE movies SET resume_pos=?, length=?, pos_updated=? WHERE path=?",
+                            (v["pos"], v["length"], v.get("t"), path))
+        log("imported", len(hist), "history entries and", len(pos), "positions into", DB)
+
+    def positions(self):
+        return {p: {"pos": pos, "length": ln, "t": t} for p, pos, ln, t in self.db.execute(
+            "SELECT path, resume_pos, length, pos_updated FROM movies WHERE resume_pos IS NOT NULL")}
+
+    def history(self, n=30):
+        return [r[0] for r in self.db.execute(
+            "SELECT path FROM movies WHERE last_watched IS NOT NULL "
+            "ORDER BY last_watched DESC LIMIT ?", (n,))]
+
+    def info(self):
+        return {p: (t, c) for p, t, c in self.db.execute(
+            "SELECT path, last_watched, watch_count FROM movies WHERE last_watched IS NOT NULL")}
+
+    def start_watch(self, path, start_pos):
+        now = int(time.time())
+        self.db.execute("INSERT INTO movies(path, last_watched, watch_count) VALUES (?, ?, 1) "
+                        "ON CONFLICT(path) DO UPDATE SET last_watched=excluded.last_watched, "
+                        "watch_count=watch_count+1", (path, now))
+        return self.db.execute("INSERT INTO watches(path, started, start_pos) VALUES (?, ?, ?)",
+                               (path, now, int(start_pos or 0))).lastrowid
+
+    def set_position(self, path, pos, length):
+        self.db.execute("UPDATE movies SET resume_pos=?, length=?, pos_updated=? WHERE path=?",
+                        (None if pos is None else int(pos), int(length) if length else None,
+                         int(time.time()), path))
+
+    def end_watch(self, watch_id, pos, length, done):
+        self.db.execute("UPDATE watches SET ended=?, end_pos=?, length=?, finished=? WHERE id=?",
+                        (int(time.time()), None if pos is None else int(pos),
+                         int(length) if length else None, int(done), watch_id))
+
+
+def when(t):
+    lt, now = time.localtime(t), time.localtime()
+    day = ("today" if lt[:3] == now[:3] else
+           time.strftime("%a %b %-d" + (", %Y" if lt.tm_year != now.tm_year else ""), lt))
+    return f"{day}, {time.strftime('%-I:%M %p', lt).lower()}"
+
+
 # --------------------------------------------------------- single instance
 def send(cmd, timeout=2.0):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -340,8 +432,11 @@ class PopcornPi:
     def __init__(self, start_hidden=False):
         self.cfg = load_config()
         self.items = load_json(LIBRARY_CACHE, [])
-        self.history = load_json(HISTORY, [])
-        self.positions = load_json(POSITIONS, {})
+        self.store = Store()
+        self.history = self.store.history()
+        self.positions = self.store.positions()
+        self.watched = self.store.info()
+        self.watch_id = None
         self._bus = None
         self.player_bus = None
         self.playing_path = None
@@ -581,6 +676,8 @@ class PopcornPi:
         sp = self.positions.get(m["path"])
         if sp:
             sub = (sub + "   " if sub else "") + f"resume at {hms(sp['pos'])}"
+        if recent and self.watched.get(m["path"], (None,))[0]:
+            sub = (sub + "   " if sub else "") + "watched " + when(self.watched[m["path"]][0])
         tag = "▶ " if recent else ""
         return f"{tag}<b>{t}</b>" + (f"   <span foreground='#a0a0aa'>{sub}</span>" if sub else "")
 
@@ -669,7 +766,14 @@ class PopcornPi:
             rel = os.path.relpath(os.path.dirname(m["path"]), m.get("root") or "/")
             gb = m["size"] / 1024 ** 3
             size = f"{gb:.1f} GB" if gb >= 1 else f"{m['size'] / 1024 ** 2:.0f} MB"
-            self.d_info.set_text(f"{'' if rel == '.' else rel + chr(10)}{size}"
+            seen = self.watched.get(m["path"])
+            last = ""
+            if seen and seen[0]:
+                last = f"\nLast watched {when(seen[0])}" + (f" · {seen[1]} times" if seen[1] > 1 else "")
+            sp = self.positions.get(m["path"])
+            if sp:
+                last += f"\nStopped at {hms(sp['pos'])} of {hms(sp['length'])}"
+            self.d_info.set_text(f"{'' if rel == '.' else rel + chr(10)}{size}{last}"
                                  + ("" if m["cast"] else "\nNo cast list"))
             for name, char in m["cast"][:15]:
                 b = self.button(name + (f"  ·  {char}" if char else ""),
@@ -748,8 +852,9 @@ class PopcornPi:
         except OSError as e:
             self.status.set_text(f"Couldn't start the player: {e}")
             return
-        self.history = [m["path"]] + [p for p in self.history if p != m["path"]][:29]
-        save_json(HISTORY, self.history)
+        self.watch_id = self.store.start_watch(m["path"], start)
+        self.history = self.store.history()
+        self.watched = self.store.info()
         log("playing", m["path"], f"from {hms(start)}" if start else "")
         self.playing_path, self.player_bus, self.cur_pos = m["path"], None, None
         self.hide_menu()
@@ -824,8 +929,14 @@ class PopcornPi:
         elif pos >= 60:
             self.positions[self.playing_path] = {"pos": round(pos), "length": round(length),
                                                  "t": int(time.time())}
-        if self.positions.get(self.playing_path) != before:
-            save_json(POSITIONS, self.positions)
+        after = self.positions.get(self.playing_path)
+        if after != before:
+            self.store.set_position(self.playing_path, after and after["pos"],
+                                    (after or {}).get("length", length))
+        if final and self.watch_id:
+            self.store.end_watch(self.watch_id, pos, length, finished(pos, length))
+            self.watch_id = None
+        if after != before:
             if final:
                 log("position", self.playing_path, hms(pos), "of", hms(length),
                     "(saved)" if self.playing_path in self.positions else "(cleared)")
@@ -865,7 +976,7 @@ class PopcornPi:
             self.play(idx, start=self.positions[path]["pos"])
         else:
             self.positions.pop(path, None)
-            save_json(POSITIONS, self.positions)
+            self.store.set_position(path, None, None)
             self.play(idx, start=0)
 
     def cancel_ask(self):
