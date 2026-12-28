@@ -17,6 +17,7 @@ import fcntl
 import fnmatch
 import json
 import os
+import random
 import re
 import shlex
 import socket
@@ -483,6 +484,8 @@ class PopcornPi:
         self.cur_pos = None
         self.pos_saved_t = 0.0
         self.ask_idx = None
+        self.queue = []              # shuffle play: movies still to come
+        self.queue_name = None
         self.index_actors()
         self.mode = "title"          # or "actor"
         self.query = ""
@@ -767,8 +770,10 @@ class PopcornPi:
             ms = sorted(a["movies"], key=lambda x: (-(self.items[x[0]]["year"] or 0),
                                                      sort_key(self.items[x[0]]["title"])))
             rows = [("movie", i, f"as {c}" if c else None) for i, c in ms]
+            if len(self.unique_movies(self.sel_actor)) > 1:
+                rows.insert(0, ("shuffle", self.sel_actor, None))
             self.qlabel.set_text(f"Movies with {a['name']}")
-            self.status.set_text(f"{len(rows)} videos · Back: actor list")
+            self.status.set_text(f"{len(a['movies'])} videos · Back: actor list")
         else:
             toks = key(self.query).split()
             if toks:
@@ -790,6 +795,10 @@ class PopcornPi:
                 m = self.items[ref]
                 tag = extra if extra in ("recent", "new") else None
                 self.store.append([self.movie_markup(m, None if tag else extra, tag)])
+            elif kind == "shuffle":
+                n = len(self.unique_movies(ref))
+                self.store.append([f"<span foreground='#f5c518'><b>Shuffle play</b></span>   "
+                                   f"<span foreground='#a0a0aa'>all {n} videos in random order</span>"])
             else:
                 a = self.actors[ref]
                 n = len(a["movies"])
@@ -847,6 +856,15 @@ class PopcornPi:
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
             self.cast_box.show_all()
+        elif kind == "shuffle":
+            a = self.actors[ref]
+            n = len(self.unique_movies(ref))
+            self.d_title.set_text(f"Shuffle play: {a['name']}")
+            self.d_info.set_text(f"Plays all {n} videos with {a['name']} in random order, "
+                                 "one after another, each from the beginning.\n\n"
+                                 "When one finishes, the next starts by itself.\n"
+                                 "Back during a movie stops the shuffle and returns here.\n\n"
+                                 "OK: start")
         else:
             a = self.actors[ref]
             self.d_title.set_text(a["name"])
@@ -892,8 +910,39 @@ class PopcornPi:
         kind, ref, _ = row
         if kind == "actor":
             self.show_actor(ref)
+        elif kind == "shuffle":
+            self.start_shuffle(ref)
         else:
+            self.queue = []
             self.play(ref)
+
+    def unique_movies(self, actor_key):
+        """The actor's videos, with second copies of the same movie left out."""
+        seen, out = set(), []
+        for i, _ in self.actors[actor_key]["movies"]:
+            m = self.items[i]
+            k = (sort_key(m["title"]), m["year"])
+            if k not in seen:
+                seen.add(k)
+                out.append(i)
+        return out
+
+    def start_shuffle(self, actor_key):
+        order = self.unique_movies(actor_key)
+        random.shuffle(order)
+        self.queue, self.queue_name = order, self.actors[actor_key]["name"]
+        log(f"shuffle: {len(order)} videos with {self.queue_name}")
+        self.play_next()
+
+    def play_next(self):
+        while self.queue:
+            idx = self.queue.pop(0)
+            if os.path.exists(self.items[idx]["path"]):
+                self.play(idx, start=0)
+                if self.player is not None:
+                    return True
+        self.queue_name = None
+        return False
 
     def play(self, idx, start=None):
         m = self.items[idx]
@@ -930,8 +979,14 @@ class PopcornPi:
             if time.monotonic() - self.pos_saved_t > 10:
                 self.save_position()
             return True
+        done = bool(self.cur_pos) and finished(*self.cur_pos)
         self.save_position(final=True)
         self.player = self.player_bus = self.playing_path = self.cur_pos = None
+        if self.queue:
+            if done and self.play_next():          # watched to the end: next one in the shuffle
+                return False
+            log(f"shuffle stopped ({len(self.queue)} not played)")
+            self.queue, self.queue_name = [], None
         self.show_menu()
         self.refresh(keep_cursor=True)
         self.tree.grab_focus()

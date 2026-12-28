@@ -19,6 +19,8 @@ entry, desktop autostart, the remote service (user) and the watcher service (sys
 - **On-screen keyboard** on the left: arrows move, OK types. Right from the keys goes to the list.
 - **Title / Actor** (Up from the keys): search titles, or find an actor and list all their movies
   (newest first, with their character). From a movie's cast list, OK on a name shows that actor's movies.
+- **Shuffle play** (first row of an actor's movie list): plays all their movies in random order,
+  one after another, each from the start. Back during a movie stops the shuffle.
 - **OK** on a movie plays it in VLC full screen; the menu comes back when VLC closes.
 - **Back**: deletes a letter, goes back to the keys, or back from an actor's movies.
 - **Exit to desktop** (top right) or Esc hides the menu.
