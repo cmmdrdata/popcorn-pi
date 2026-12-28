@@ -226,6 +226,24 @@ def read_actors_txt(path):
     return cast
 
 
+def read_directors(path):
+    """The '# Director: A, B' line that find_actors writes (none if TMDb had none)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.startswith("#"):
+                    break
+                if line.startswith("# Director:"):
+                    v = line.split(":", 1)[1].strip()
+                    return [] if not v or v.startswith("(") else [x.strip() for x in v.split(",") if x.strip()]
+    except OSError:
+        pass
+    return []
+
+
+DIRECTOR = "\x01director"        # role marker in the people index
+
+
 def read_actor_xml(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -285,15 +303,18 @@ def scan(cfg):
                     continue
                 if st.st_size < cfg["min_size"]:
                     continue
-                cast = (read_actors_txt(os.path.join(d, stem + ".actors.txt"))
-                        if stem + ".actors.txt" in names else folder_cast)
+                at = os.path.join(d, stem + ".actors.txt")
+                has_at = stem + ".actors.txt" in names
+                cast = read_actors_txt(at) if has_at else folder_cast
+                directors = read_directors(at) if has_at else []
                 title, year = display_title(stem)
                 if year is None:            # "A Christmas Story (1983)/A Christmas Story.mp4"
                     ft, fy = display_title(os.path.basename(d))
                     if fy and key(title).startswith(key(ft)):
                         year = fy
                 here.append({"path": p, "title": title, "year": year, "size": st.st_size,
-                             "cast": cast, "root": root, "added": int(st.st_mtime)})
+                             "cast": cast, "directors": directors, "root": root,
+                             "added": int(st.st_mtime)})
             label = folder_label(d, root) if len(here) > 1 else None
             for m in here:
                 m["folder"] = label
@@ -510,14 +531,23 @@ class PopcornPi:
         for i, m in enumerate(self.items):
             m["_key"] = " " + key(m["title"] + " " + str(m["year"] or "") + " "
                                   + (m.get("folder") or "")) + " "
-            seen = set()
+            roles = {}                       # person -> what they did in this movie
+            for name in m.get("directors") or []:
+                k = key(name)
+                if k and k not in roles:
+                    roles[k] = [name, True, ""]
             for name, char in m["cast"]:
                 k = key(name)
-                if not k or k in seen:
+                if not k:
                     continue
-                seen.add(k)
+                if k in roles:
+                    if roles[k][1] and not roles[k][2]:
+                        roles[k][2] = char           # directed and acted in it
+                    continue
+                roles[k] = [name, False, char]
+            for k, (name, directed, char) in roles.items():
                 a = self.actors.setdefault(k, {"name": name, "movies": []})
-                a["movies"].append((i, char))
+                a["movies"].append((i, (DIRECTOR + ("|" + char if char else "")) if directed else char))
         self.actor_keys = sorted(self.actors)
 
     def rescan(self, *_):
@@ -769,7 +799,12 @@ class PopcornPi:
             a = self.actors[self.sel_actor]
             ms = sorted(a["movies"], key=lambda x: (-(self.items[x[0]]["year"] or 0),
                                                      sort_key(self.items[x[0]]["title"])))
-            rows = [("movie", i, f"as {c}" if c else None) for i, c in ms]
+            def role(c):
+                if c and c.startswith(DIRECTOR):
+                    as_ = c[len(DIRECTOR) + 1:]
+                    return "director" + (f", as {as_}" if as_ else "")
+                return f"as {c}" if c else None
+            rows = [("movie", i, role(c)) for i, c in ms]
             if len(self.unique_movies(self.sel_actor)) > 1:
                 rows.insert(0, ("shuffle", self.sel_actor, None))
             self.qlabel.set_text(f"Movies with {a['name']}")
@@ -783,9 +818,9 @@ class PopcornPi:
                 ks = [k for k in self.actor_keys if hit(k)]
                 ks.sort(key=lambda k: (-len(self.actors[k]["movies"]), k))
                 rows = [("actor", k, None) for k in ks[:300]]
-                self.status.set_text(f"{len(ks)} actors match")
+                self.status.set_text(f"{len(ks)} actors and directors match")
             else:
-                self.status.set_text(f"Type part of a name · {len(self.actors)} actors")
+                self.status.set_text(f"Type part of a name · {len(self.actors)} actors and directors")
             self.qlabel.set_text(f"Search actors: {self.query}▏")
         self.rows = rows
         self.tree.set_model(None)
@@ -846,9 +881,12 @@ class PopcornPi:
             sp = self.positions.get(m["path"])
             if sp:
                 last += f"\nStopped at {hms(sp['pos'])} of {hms(sp['length'])}"
-            self.d_info.set_text(f"{'' if rel == '.' else rel + chr(10)}{size}{last}"
+            dirs = m.get("directors") or []
+            self.d_info.set_text((f"Directed by {', '.join(dirs)}\n" if dirs else "")
+                                 + f"{'' if rel == '.' else rel + chr(10)}{size}{last}"
                                  + ("" if m["cast"] else "\nNo cast list"))
-            for name, char in m["cast"][:15]:
+            people = [(n, "director") for n in dirs] + [tuple(c) for c in m["cast"]]
+            for name, char in people[:15]:
                 b = self.button(name + (f"  ·  {char}" if char else ""),
                                 lambda _b, n=name: self.show_actor(key(n)), "cast")
                 b.get_child().set_xalign(0)
