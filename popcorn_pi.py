@@ -311,6 +311,27 @@ PIECE = re.compile(r"\b(part|pt|cd|disc|disk|dvd|vol|volume|episode|ep|chapter|r
                    r"\b[Ss]\d{1,2}[ ._-]?[Ee]\d{1,3}\b|\b\d{1,2}x\d{2}\b|VTS_\d|\.title\d", re.I)
 
 
+PART = re.compile(r"(?<![a-z])(part|pt|cd|disc|disk|vol|volume)[ ._-]*(\d{1,2})(?!\d)", re.I)
+PART_NAME = {"part": "Part", "pt": "Part", "cd": "CD", "disc": "Disc", "disk": "Disc",
+             "vol": "Vol", "volume": "Vol"}
+
+
+def with_part(title, stem):
+    """Keep 'Part 2' / 'CD 1' / 'Disc 3' that display_title cut off with the junk, so the
+    pieces of a long movie can be told apart: 'Pride and Prejudice · Part 2'."""
+    m = PART.search(re.sub(r"[._]+", " ", stem))
+    if not m:
+        return title
+    label = "%s %d" % (PART_NAME[m.group(1).lower()], int(m.group(2)))
+    if key(label) in key(title):          # already in the real title ("Mockingjay Part 2")
+        return title
+    return "%s · %s" % (title, label)
+
+
+EPISODE_PIECE = re.compile(r"\b[Ss]\d{1,2}[ ._-]?[Ee]\d{1,3}\b|\b\d{1,2}x\d{2}\b|VTS_\d|\.title\d|"
+                           r"\b(episode|ep|chapter|reel)[ ._-]*\d", re.I)
+
+
 def merge_copies(items):
     """One row per movie. Copies are merged when they are the same file (same name and
     size) anywhere, or when they have the same title and year and each is the only video
@@ -323,7 +344,9 @@ def merge_copies(items):
     def key_of(m):
         d, base = os.path.split(m["path"])
         stem = os.path.splitext(base)[0]
-        piece = PIECE.search(stem)
+        # a piece of something longer: a part number we added to the title, or episode/DVD
+        # markers in the name. "Mockingjay Part 2" is a title, not a piece.
+        piece = " · " in m["title"] or EPISODE_PIECE.search(stem)
         # loose movies (no series folder) or a small folder: same title and year is the same movie
         if m["year"] and not piece and (not m.get("folder") or m.get("_n_in_dir", 1) <= 3):
             return ("title", sort_key(m["title"]), m["year"])
@@ -416,6 +439,7 @@ def scan(cfg, prev=None):
                     else:
                         cast, directors = read_actors_txt(at), read_directors(at)
                 title, year = display_title(stem)
+                title = with_part(title, stem)
                 if year is None:            # "A Christmas Story (1983)/A Christmas Story.mp4"
                     ft, fy = display_title(os.path.basename(d))
                     if fy and key(title).startswith(key(ft)):
