@@ -241,7 +241,37 @@ def read_directors(path):
     return []
 
 
-DIRECTOR = "\x01director"        # role marker in the people index
+DIRECTOR = "\x01director"
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+
+
+def pick_image(d, names, stem, n_videos):
+    """A picture for the movie: '<video name>.jpg', then poster/folder/cover, then, in a
+    folder holding one movie, its biggest picture. None in collection folders."""
+    # leave out site adverts that come with downloads ("WWW.YIFY-TORRENTS.COM.jpg")
+    imgs = [f for f in names if f.lower().endswith(IMAGE_EXT) and not f.startswith(".")
+            and not re.search(r"www|\.(com|net|org|to)\b|torrent|yify|yts|rarbg|etrg|eztv|infoid|"
+                              r"proof|screens?(hot)?s?\b", f, re.I)]
+    if not imgs:
+        return None
+    low = {f.lower(): f for f in imgs}
+    for want in [stem.lower() + e for e in IMAGE_EXT] + \
+                [b + e for b in ("poster", "folder", "cover", "movie", "front") for e in IMAGE_EXT]:
+        if want in low:
+            return os.path.join(d, low[want])
+    if n_videos > 3:                  # a collection folder: its pictures aren't this movie's
+        return None
+    best, size = None, 0
+    for f in imgs:
+        if re.search(r"screen|sample|thumb|banner|logo", f, re.I):
+            continue
+        try:
+            sz = os.path.getsize(os.path.join(d, f))
+        except OSError:
+            continue
+        if 5000 < sz < 15_000_000 and sz > size:
+            best, size = f, sz
+    return os.path.join(d, best) if best else None        # role marker in the people index
 
 
 def read_actor_xml(path):
@@ -318,6 +348,8 @@ def scan(cfg):
             label = folder_label(d, root) if len(here) > 1 else None
             for m in here:
                 m["folder"] = label
+                m["image"] = pick_image(d, files, os.path.splitext(os.path.basename(m["path"]))[0],
+                                        len(here))
             items += here
     items.sort(key=lambda m: (sort_key(m["title"]), m["year"] or 0, m["path"]))
     return items
@@ -451,7 +483,7 @@ import gi  # noqa: E402
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
 
 
 def hms(sec):
@@ -707,6 +739,12 @@ class PopcornPi:
         self.d_info.get_style_context().add_class("dim")
         self.d_info.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.cast_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.d_image = Gtk.Image(halign=Gtk.Align.START)
+        self.img_w = int(base * 20) - 16
+        self.img_h = int(self.win.get_screen().get_height() * 0.40) if self.win.get_screen() else 420
+        self.img_want = None
+        self.img_cache = {}
+        dbox.pack_start(self.d_image, False, False, 0)
         dbox.pack_start(self.d_title, False, False, 0)
         dbox.pack_start(self.d_info, False, False, 0)
         dsw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -864,10 +902,12 @@ class PopcornPi:
         self.cast_buttons = []
         row = self.current_row()
         if row is None:
+            self.show_image(None)
             self.d_title.set_text("No matches" if (self.query or self.sel_actor) else "")
             self.d_info.set_text("")
             return
         kind, ref, _ = row
+        self.show_image(self.items[ref].get("image") if kind == "movie" else None)
         if kind == "movie":
             m = self.items[ref]
             self.d_title.set_text(m["title"] + (f" ({m['year']})" if m["year"] else ""))
@@ -909,6 +949,43 @@ class PopcornPi:
             titles = [self.items[i]["title"] for i, _ in a["movies"][:8]]
             self.d_info.set_text(f"{len(a['movies'])} videos\n\n" + "\n".join(titles)
                                  + ("\n…" if len(a["movies"]) > 8 else "") + "\n\nOK: show them")
+
+    def show_image(self, path):
+        """Show the movie's picture; it's read in the background so moving through the
+        list stays quick, and only the latest selection's picture is shown."""
+        self.img_want = path
+        if not path:
+            self.d_image.clear()
+            self.d_image.hide()
+            return
+        if path in self.img_cache:
+            pb = self.img_cache[path]
+            if pb:
+                self.d_image.set_from_pixbuf(pb)
+                self.d_image.show()
+            else:
+                self.d_image.hide()
+            return
+        self.d_image.hide()
+        w, h = self.img_w, self.img_h
+
+        def work():
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, w, h, True)
+                pb = pb.apply_embedded_orientation() or pb
+            except Exception:
+                pb = None
+            GLib.idle_add(done, pb)
+
+        def done(pb):
+            if len(self.img_cache) > 200:
+                self.img_cache.clear()
+            self.img_cache[path] = pb
+            if self.img_want == path:
+                self.show_image(path)
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------- actions
     def set_mode(self, mode):
