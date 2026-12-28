@@ -741,7 +741,8 @@ class PopcornPi:
         self.cast_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.d_image = Gtk.Image(halign=Gtk.Align.START)
         self.img_w = int(base * 20) - 16
-        self.img_h = int(self.win.get_screen().get_height() * 0.40) if self.win.get_screen() else 420
+        mon = Gdk.Display.get_default().get_monitor(0) if Gdk.Display.get_default() else None
+        self.img_h = int(mon.get_geometry().height * 0.40) if mon else 420
         self.img_want = None
         self.img_cache = {}
         dbox.pack_start(self.d_image, False, False, 0)
