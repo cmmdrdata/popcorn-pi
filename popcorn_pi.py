@@ -267,7 +267,7 @@ def scan(cfg):
             dirs[:] = sorted(x for x in dirs if not x.startswith(".")
                              and not any(fnmatch.fnmatch(x.lower(), p) for p in cfg["exclude"]))
             names = set(files)
-            folder_cast = read_actor_xml(os.path.join(d, "actor.xml")) if "actor.xml" in names else []
+            folder_cast = []            # old folder-wide actor.xml files are no longer used
             here = []
             for f in files:
                 stem, ext = os.path.splitext(f)
