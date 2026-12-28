@@ -236,8 +236,10 @@ def main():
                     vlc_key(name, state == "playing")
                     last_check = 0
                 elif state == "visible" and name in ("UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK"):
-                    if ev.value == 1 or (ev.value == 2 and name in ("UP", "DOWN")):
+                    if ev.value == 1:
                         menu("key " + name)
+                    elif ev.value == 2 and name in ("UP", "DOWN"):     # button held down
+                        menu("key %s hold" % name)
         except (OSError, subprocess.SubprocessError) as ex:
             log("error:", ex, "- retrying")
             try:

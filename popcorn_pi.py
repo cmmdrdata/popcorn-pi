@@ -1248,14 +1248,16 @@ class PopcornPi:
             return "cast"
         return None
 
-    def move_list(self, step):
+    def move_list(self, step, held=False):
+        """One row per press. Only a button held down speeds up, after about a second;
+        quick separate presses always move one row each."""
         n = len(self.rows)
         if not n:
             return False
         now = time.monotonic()
-        self.move_n = self.move_n + 1 if now - self.move_t < 0.6 else 0
+        self.move_n = self.move_n + 1 if held and now - self.move_t < 0.6 else 0
         self.move_t = now
-        fast = 1 if self.move_n < 3 else min(10, 2 ** (self.move_n - 2))
+        fast = 1 if self.move_n < 8 else min(10, 2 ** ((self.move_n - 8) // 3 + 1))
         i = self.cursor_index() or 0
         j = i + step * fast
         if j < 0:
@@ -1265,7 +1267,7 @@ class PopcornPi:
         self.tree.scroll_to_cell(Gtk.TreePath(j), None, False, 0, 0)
         return True
 
-    def nav(self, k):
+    def nav(self, k, held=False):
         w = self.win.get_focus()
         reg = self.region(w)
         if reg is None:
@@ -1320,7 +1322,7 @@ class PopcornPi:
                 self.top_buttons[i].grab_focus()
         elif reg == "list":
             if k in ("UP", "DOWN"):
-                if not self.move_list(-1 if k == "UP" else 1) and k == "UP":
+                if not self.move_list(-1 if k == "UP" else 1, held) and k == "UP":
                     self.btn_actor.grab_focus()
             elif k == "LEFT":
                 self.focus_kb()
@@ -1420,9 +1422,9 @@ class PopcornPi:
         if op == "rescan":
             self.rescan()
             return "ok"
-        if op == "key" and len(parts) == 2 and parts[1] in ("UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK"):
+        if op == "key" and len(parts) in (2, 3) and parts[1] in ("UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK"):
             if self.visible and self.player is None:
-                self.nav(parts[1])
+                self.nav(parts[1], held=parts[2:] == ["hold"])
             return self.state()
         if op == "trigger" and len(parts) == 2 and parts[1] == "tv_off":
             if self.cfg["pause_tv_off"]:
