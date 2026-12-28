@@ -69,6 +69,9 @@ pause_when_tv_off = yes
 [display]
 # Text size: 1.0 is normal for a 1080p TV; try 1.2 if it's hard to read.
 font_scale = 1.0
+# "Recently added" at the top of the list: how many, and how new (days) a video must be.
+new_count = 15
+new_days = 90
 
 [reopen]
 # Bring the menu back (if it was closed to the desktop) when:
@@ -140,6 +143,8 @@ def load_config():
         "min_size": int(get("library", "min_size_mb", float) * 1024 * 1024),
         "command": get("player", "command", shlex.split),
         "font_scale": get("display", "font_scale", pos_float),
+        "new_count": get("display", "new_count", int),
+        "new_days": get("display", "new_days", float),
         "reopen": {k: get("reopen", k, yes) for k in ("vnc", "hdmi", "tv_input")},
         "resume": get("playback", "resume", resume_mode),
         "pause_tv_off": get("playback", "pause_when_tv_off", yes),
@@ -231,6 +236,26 @@ def read_actor_xml(path):
     return [[n, ""] for n in names]
 
 
+GENERIC_DIR = re.compile(r"\b(season|series|disc|disk|dvd|volume|vol|cd|part|s)\s*\d+|\bcomplete\b|^video ts$|^\d+$", re.I)
+
+
+def folder_label(d, root):
+    """Folder name to show for videos that share a folder (a series, a collection):
+    'ER/er.season.15.complete' -> 'ER › er season 15 complete'."""
+    rel = os.path.relpath(d, root)
+    if rel == ".":
+        return None
+    parts = [tidy(re.sub(r"[._]+", " ", x)) for x in rel.split(os.sep)]
+    parts = [x for x in parts if x]
+    if parts and parts[0].lower() == "browse":       # the top-level " Browse" folder
+        parts = parts[1:]
+    if not parts:
+        return None
+    if GENERIC_DIR.search(parts[-1]) and len(parts) > 1:
+        return f"{parts[-2]} › {parts[-1]}"
+    return parts[-1]
+
+
 def scan(cfg):
     items = []
     for root in cfg["folders"]:
@@ -242,6 +267,7 @@ def scan(cfg):
                              and not any(fnmatch.fnmatch(x.lower(), p) for p in cfg["exclude"]))
             names = set(files)
             folder_cast = read_actor_xml(os.path.join(d, "actor.xml")) if "actor.xml" in names else []
+            here = []
             for f in files:
                 stem, ext = os.path.splitext(f)
                 if ext.lower() not in cfg["extensions"] or re.search(r"\bsample\b", f, re.I):
@@ -265,8 +291,12 @@ def scan(cfg):
                     ft, fy = display_title(os.path.basename(d))
                     if fy and key(title).startswith(key(ft)):
                         year = fy
-                items.append({"path": p, "title": title, "year": year, "size": st.st_size,
-                              "cast": cast, "root": root})
+                here.append({"path": p, "title": title, "year": year, "size": st.st_size,
+                             "cast": cast, "root": root, "added": int(st.st_mtime)})
+            label = folder_label(d, root) if len(here) > 1 else None
+            for m in here:
+                m["folder"] = label
+            items += here
     items.sort(key=lambda m: (sort_key(m["title"]), m["year"] or 0, m["path"]))
     return items
 
@@ -370,6 +400,11 @@ class Store:
                          int(length) if length else None, int(done), watch_id))
 
 
+def day(t):
+    lt, now = time.localtime(t), time.localtime()
+    return time.strftime("%b %-d" + (", %Y" if lt.tm_year != now.tm_year else ""), lt)
+
+
 def when(t):
     lt, now = time.localtime(t), time.localtime()
     day = ("today" if lt[:3] == now[:3] else
@@ -470,7 +505,8 @@ class PopcornPi:
     def index_actors(self):
         self.actors = {}
         for i, m in enumerate(self.items):
-            m["_key"] = " " + key(m["title"] + " " + str(m["year"] or "")) + " "
+            m["_key"] = " " + key(m["title"] + " " + str(m["year"] or "") + " "
+                                  + (m.get("folder") or "")) + " "
             seen = set()
             for name, char in m["cast"]:
                 k = key(name)
@@ -675,16 +711,23 @@ class PopcornPi:
     def esc(self, s):
         return GLib.markup_escape_text(s)
 
-    def movie_markup(self, m, extra=None, recent=False):
+    def movie_markup(self, m, extra=None, tag=None):
         t = self.esc(m["title"]) + (f" ({m['year']})" if m["year"] else "")
-        sub = self.esc(extra) if extra else ""
+        notes = []
+        if m.get("folder"):
+            notes.append(self.esc(m["folder"]))
+        if extra:
+            notes.append(self.esc(extra))
         sp = self.positions.get(m["path"])
         if sp:
-            sub = (sub + "   " if sub else "") + f"resume at {hms(sp['pos'])}"
-        if recent and self.watched.get(m["path"], (None,))[0]:
-            sub = (sub + "   " if sub else "") + "watched " + when(self.watched[m["path"]][0])
-        tag = "▶ " if recent else ""
-        return f"{tag}<b>{t}</b>" + (f"   <span foreground='#a0a0aa'>{sub}</span>" if sub else "")
+            notes.append(f"resume at {hms(sp['pos'])}")
+        if tag == "recent" and self.watched.get(m["path"], (None,))[0]:
+            notes.append("watched " + when(self.watched[m["path"]][0]))
+        if tag == "new" and m.get("added"):
+            notes.append("added " + day(m["added"]))
+        prefix = {"recent": "▶ ", "new": "<span foreground='#f5c518'><b>NEW</b></span>  "}.get(tag, "")
+        return f"{prefix}<b>{t}</b>" + (f"   <span foreground='#a0a0aa'>{'  ·  '.join(notes)}</span>"
+                                         if notes else "")
 
     def refresh(self, keep_cursor=False):
         old = self.current_row() if keep_cursor else None
@@ -693,13 +736,29 @@ class PopcornPi:
             toks = key(self.query).split()
             if not toks:
                 pos = {m["path"]: i for i, m in enumerate(self.items)}
-                recent = [pos[p] for p in self.history if p in pos][:10]
+                cutoff = time.time() - self.cfg["new_days"] * 86400
+                new, per_dir = [], {}
+                for i in sorted(range(len(self.items)), key=lambda i: -(self.items[i].get("added") or 0)):
+                    m = self.items[i]
+                    if len(new) >= self.cfg["new_count"] or (m.get("added") or 0) < cutoff:
+                        break
+                    dk = os.path.dirname(m["path"])
+                    if per_dir.get(dk, 0) >= 3:            # a new season doesn't fill the list
+                        continue
+                    per_dir[dk] = per_dir.get(dk, 0) + 1
+                    new.append(i)
+                shown = set(new)
+                recent = [pos[p] for p in self.history if p in pos and pos[p] not in shown][:10]
+                shown |= set(recent)
+                rows += [("movie", i, "new") for i in new]
                 rows += [("movie", i, "recent") for i in recent]
-                rows += [("movie", i, None) for i in range(len(self.items)) if i not in recent]
+                rows += [("movie", i, None) for i in range(len(self.items)) if i not in shown]
             else:
+                # short words ("er", "7") must start a word, longer ones can be anywhere
+                pats = [(" " + t) if len(t) <= 2 else t for t in toks]
                 rows = [("movie", i, None) for i, m in enumerate(self.items)
-                        if all(t in m["_key"] for t in toks)]
-            n = sum(1 for r in rows if r[2] != "recent")
+                        if all(t in m["_key"] for t in pats)]
+            n = sum(1 for r in rows if r[2] not in ("recent", "new"))
             self.qlabel.set_text(f"Search titles: {self.query}▏")
             self.status.set_text(f"{n} of {len(self.items)} videos"
                                  + ("  (scanning…)" if self.scanning else ""))
@@ -729,8 +788,8 @@ class PopcornPi:
         for kind, ref, extra in rows:
             if kind == "movie":
                 m = self.items[ref]
-                self.store.append([self.movie_markup(m, None if extra == "recent" else extra,
-                                                     extra == "recent")])
+                tag = extra if extra in ("recent", "new") else None
+                self.store.append([self.movie_markup(m, None if tag else extra, tag)])
             else:
                 a = self.actors[ref]
                 n = len(a["movies"])

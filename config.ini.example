@@ -26,6 +26,9 @@ pause_when_tv_off = yes
 [display]
 # Text size: 1.0 is normal for a 1080p TV; try 1.2 if it's hard to read.
 font_scale = 1.0
+# "Recently added" at the top of the list: how many, and how new (days) a video must be.
+new_count = 15
+new_days = 90
 
 [reopen]
 # Bring the menu back (if it was closed to the desktop) when:
