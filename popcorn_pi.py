@@ -12,6 +12,7 @@ or a keyboard, and play the chosen one in VLC.
 Settings: ~/.config/popcorn-pi/config.ini (created with defaults on first run).
 It only reads the video folders; it never moves, renames or deletes anything.
 """
+import collections
 import configparser
 import fcntl
 import fnmatch
@@ -305,7 +306,75 @@ def folder_label(d, root):
     return parts[-1]
 
 
-def scan(cfg):
+PIECE = re.compile(r"\b(part|pt|cd|disc|disk|dvd|vol|volume|episode|ep|chapter|reel)[ ._-]*\d|"
+                   r"\b(part|disc|disk) ?(one|two|three|i{1,3}|iv)\b|"
+                   r"\b[Ss]\d{1,2}[ ._-]?[Ee]\d{1,3}\b|\b\d{1,2}x\d{2}\b|VTS_\d|\.title\d", re.I)
+
+
+def merge_copies(items):
+    """One row per movie. Copies are merged when they are the same file (same name and
+    size) anywhere, or when they have the same title and year and each is the only video
+    in its folder (so parts, episodes and DVD pieces are never merged). The biggest copy
+    is listed; the others go in m["copies"]."""
+    groups, order = {}, []
+    stems = collections.Counter((os.path.dirname(m["path"]), os.path.splitext(os.path.basename(m["path"]))[0].lower())
+                                for m in items)
+
+    def key_of(m):
+        d, base = os.path.split(m["path"])
+        stem = os.path.splitext(base)[0]
+        piece = PIECE.search(stem)
+        # loose movies (no series folder) or a small folder: same title and year is the same movie
+        if m["year"] and not piece and (not m.get("folder") or m.get("_n_in_dir", 1) <= 3):
+            return ("title", sort_key(m["title"]), m["year"])
+        # in a collection folder: "Dr.No.mkv" and "Dr.No.mp4" side by side are one movie
+        if stems[(d, stem.lower())] > 1:
+            return ("stem", d, stem.lower())
+        return ("file", os.path.basename(m["path"]).lower(), m["size"])
+
+    for m in items:
+        k = key_of(m)
+        if k not in groups:
+            groups[k] = []
+            order.append(k)
+        groups[k].append(m)
+    # an exact copy of a movie that was merged by title joins that group too
+    by_file = {}
+    for k in order:
+        if k[0] == "title":
+            for m in groups[k]:
+                by_file[(os.path.basename(m["path"]).lower(), m["size"])] = k
+    out = []
+    for k in order:
+        g = groups.get(k)
+        if not g:
+            continue
+        if k[0] == "file" and k[1:] in by_file and by_file[k[1:]] != k:
+            groups[by_file[k[1:]]].extend(g)
+            groups[k] = None
+    for k in order:
+        g = groups.get(k)
+        if not g:
+            continue
+        g.sort(key=lambda m: (-m["size"], len(m["path"]), m["path"]))
+        top = dict(g[0])
+        if not top["cast"]:
+            for m in g[1:]:
+                if m["cast"]:
+                    top["cast"], top["directors"] = m["cast"], m.get("directors", [])
+                    break
+        if not top.get("image"):
+            top["image"] = next((m["image"] for m in g if m.get("image")), None)
+        top["copies"] = [{"path": m["path"], "size": m["size"]} for m in g[1:]]
+        top.pop("_n_in_dir", None)
+        out.append(top)
+    return out
+
+
+def scan(cfg, prev=None):
+    """prev: the last scan's items by path. A cast file whose date hasn't changed isn't
+    read again (on a cold disk reading ~2,700 small files takes a minute or more)."""
+    prev = prev or {}
     items = []
     for root in cfg["folders"]:
         if not os.path.isdir(root):
@@ -335,22 +404,34 @@ def scan(cfg):
                     continue
                 at = os.path.join(d, stem + ".actors.txt")
                 has_at = stem + ".actors.txt" in names
-                cast = read_actors_txt(at) if has_at else folder_cast
-                directors = read_directors(at) if has_at else []
+                cast, directors, cast_mtime = folder_cast, [], None
+                if has_at:
+                    try:
+                        cast_mtime = os.stat(at).st_mtime_ns
+                    except OSError:
+                        cast_mtime = None
+                    old = prev.get(p)
+                    if old and cast_mtime and old.get("cast_mtime") == cast_mtime:
+                        cast, directors = old.get("cast", []), old.get("directors", [])
+                    else:
+                        cast, directors = read_actors_txt(at), read_directors(at)
                 title, year = display_title(stem)
                 if year is None:            # "A Christmas Story (1983)/A Christmas Story.mp4"
                     ft, fy = display_title(os.path.basename(d))
                     if fy and key(title).startswith(key(ft)):
                         year = fy
                 here.append({"path": p, "title": title, "year": year, "size": st.st_size,
-                             "cast": cast, "directors": directors, "root": root,
+                             "cast": cast, "directors": directors, "cast_mtime": cast_mtime,
+                             "root": root,
                              "added": int(st.st_mtime)})
             label = folder_label(d, root) if len(here) > 1 else None
             for m in here:
                 m["folder"] = label
+                m["_n_in_dir"] = len(here)
                 m["image"] = pick_image(d, files, os.path.splitext(os.path.basename(m["path"]))[0],
                                         len(here))
             items += here
+    items = merge_copies(items)
     items.sort(key=lambda m: (sort_key(m["title"]), m["year"] or 0, m["path"]))
     return items
 
@@ -558,7 +639,25 @@ class PopcornPi:
         self.rescan()
 
     # ------------------------------------------------------------- data
+    def prefer_watched_copy(self):
+        """If you watched one of the copies of a movie, that copy is the one listed (so
+        resume and 'watched' carry on with it)."""
+        for m in self.items:
+            if not m.get("copies"):
+                continue
+            paths = [m["path"]] + [c["path"] for c in m["copies"]]
+            def score(p):
+                sp = self.positions.get(p)
+                w = self.watched.get(p)
+                return (1 if sp else 0, (sp or {}).get("t") or 0, w[0] if w and w[0] else 0)
+            best = max(paths, key=score)
+            if best != m["path"] and score(best) > score(m["path"]):
+                sizes = {m["path"]: m["size"], **{c["path"]: c["size"] for c in m["copies"]}}
+                m["copies"] = [{"path": p, "size": sizes[p]} for p in paths if p != best]
+                m["path"], m["size"] = best, sizes[best]
+
     def index_actors(self):
+        self.prefer_watched_copy()
         self.actors = {}
         for i, m in enumerate(self.items):
             m["_key"] = " " + key(m["title"] + " " + str(m["year"] or "") + " "
@@ -589,10 +688,11 @@ class PopcornPi:
         self.cfg = load_config()
         self.status.set_text("Scanning for movies…")
         cfg = dict(self.cfg)
+        prev = {m["path"]: m for m in self.items}
 
         def work():
             try:
-                items = scan(cfg)
+                items = scan(cfg, prev)
             except Exception as e:  # never take the menu down over a scan problem
                 log("scan failed:", e)
                 items = None
@@ -808,6 +908,9 @@ class PopcornPi:
             toks = key(self.query).split()
             if not toks:
                 pos = {m["path"]: i for i, m in enumerate(self.items)}
+                for i, m in enumerate(self.items):
+                    for c in m.get("copies") or []:
+                        pos.setdefault(c["path"], i)
                 cutoff = time.time() - self.cfg["new_days"] * 86400
                 new, per_dir = [], {}
                 for i in sorted(range(len(self.items)), key=lambda i: -(self.items[i].get("added") or 0)):
@@ -820,7 +923,8 @@ class PopcornPi:
                     per_dir[dk] = per_dir.get(dk, 0) + 1
                     new.append(i)
                 shown = set(new)
-                recent = [pos[p] for p in self.history if p in pos and pos[p] not in shown][:10]
+                recent = list(dict.fromkeys(pos[p] for p in self.history
+                                            if p in pos and pos[p] not in shown))[:10]
                 shown |= set(recent)
                 rows += [("movie", i, "new") for i in new]
                 rows += [("movie", i, "recent") for i in recent]
@@ -923,8 +1027,13 @@ class PopcornPi:
             if sp:
                 last += f"\nStopped at {hms(sp['pos'])} of {hms(sp['length'])}"
             dirs = m.get("directors") or []
+            copies = m.get("copies") or []
+            more = ""
+            if copies:
+                sz = ", ".join(f"{c['size'] / 1024 ** 3:.1f} GB" for c in copies[:4])
+                more = f"\n{len(copies) + 1} copies · plays this one · others: {sz}"
             self.d_info.set_text((f"Directed by {', '.join(dirs)}\n" if dirs else "")
-                                 + f"{'' if rel == '.' else rel + chr(10)}{size}{last}"
+                                 + f"{'' if rel == '.' else rel + chr(10)}{size}{more}{last}"
                                  + ("" if m["cast"] else "\nNo cast list"))
             people = [(n, "director") for n in dirs] + [tuple(c) for c in m["cast"]]
             for name, char in people[:15]:
