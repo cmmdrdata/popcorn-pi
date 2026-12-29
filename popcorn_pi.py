@@ -249,6 +249,11 @@ IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
 def pick_image(d, names, stem, n_videos):
     """A picture for the movie: '<video name>.jpg', then poster/folder/cover, then, in a
     folder holding one movie, its biggest picture. None in collection folders."""
+    # '<video name>.jpg' is this movie's own poster, even when the name holds YIFY, RARBG...
+    own = {f.lower(): f for f in names if not f.startswith(".")}
+    for e in IMAGE_EXT:
+        if stem.lower() + e in own:
+            return os.path.join(d, own[stem.lower() + e])
     # leave out site adverts that come with downloads ("WWW.YIFY-TORRENTS.COM.jpg")
     imgs = [f for f in names if f.lower().endswith(IMAGE_EXT) and not f.startswith(".")
             and not re.search(r"www|\.(com|net|org|to)\b|torrent|yify|yts|rarbg|etrg|eztv|infoid|"
