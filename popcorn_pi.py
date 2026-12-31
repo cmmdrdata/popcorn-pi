@@ -17,6 +17,7 @@ import configparser
 import fcntl
 import hashlib
 import fnmatch
+import hmac
 import json
 import os
 import random
@@ -86,6 +87,10 @@ new_days = 90
 # People who can pick themselves (top row "Who:" button) and rate movies 1-5 stars,
 # separated by commas. Their 4-5 star movies come first in the list. Empty: no Who button.
 people =
+
+[delete]
+# 4 digits; the menu's Delete button asks for it. Empty = Delete is off.
+pin =
 
 [reopen]
 # Bring the menu back (if it was closed to the desktop) when:
@@ -279,10 +284,13 @@ STAR, HOLLOW = "★", "☆"
 SHIFT_LABELS = ["⇧ Shift", "⇧ next", "⇪ CAPS"]      # off / next letter only / caps lock
 DATED_LABEL = "Home movies with number names"
 # the lists the button under the keyboard steps through with ← / → (None: everything)
-SHELVES = [None, "dated", "fav", "christmas", "halloween", "auto"]
+SHELVES = [None, "recent", "dated", "fav", "christmas", "halloween", "auto"]
+YT_UPLOAD = os.path.join(os.path.dirname(os.path.realpath(__file__)), "youtube_upload.py")
+YT_STATE = os.path.expanduser("~/.local/share/popcorn-pi/youtube.json")
+YT_TOKEN = os.path.expanduser("~/.config/popcorn-pi/youtube_token.json")
 FAV_CAST = 6            # "main cast": the first actors listed for a movie
 FAV_RT = 75             # Rotten Tomatoes % that counts as rated highly
-SHELF_NAMES = {None: "All videos", "dated": DATED_LABEL, "fav": "High Rated w/My Fav Actors",
+SHELF_NAMES = {None: "All videos", "recent": "Recently watched", "dated": DATED_LABEL, "fav": "High Rated w/My Fav Actors",
                "christmas": "Christmas", "halloween": "Halloween", "auto": "Auto-postered"}
 CHRISTMAS = re.compile(r"christmas|xmas|\bsanta\b|grinch|rudolph|reindeer|scrooge|frosty|snowman|"
                        r"nutcracker|polar express|jingle|\belf\b|nativity|noel|mistletoe|yule", re.I)
@@ -319,12 +327,38 @@ def home_date(path):
 
 def home_name(typed, path):
     """'chloe cheer' -> 'Chloe Cheer (2015-12-17)'; '' if nothing usable was typed."""
-    t = re.sub(r"[^A-Za-z0-9 '&.,:!?-]+", " ", typed)
+    t = re.sub(r"[^A-Za-z0-9 '&.,:!?_-]+", " ", typed)
     if any(c.isupper() for c in t):            # capitals typed with Shift: keep them as typed
         t = " ".join(t.split()).strip(" .")
     else:
         t = " ".join(w[:1].upper() + w[1:] for w in t.split()).strip(" .")
     return f"{t} ({home_date(path)})" if t else ""
+def delete_plan(video, extensions):
+    """The files that go with a video: it, and files named after it (picture, cast list,
+    subtitles), unless another video shares its name."""
+    d, base = os.path.split(video)
+    stem = os.path.splitext(base)[0]
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return [base]
+    vids = {f for f in names if os.path.splitext(f)[0] == stem and os.path.splitext(f)[1].lower() in extensions}
+    if len(vids) > 1:
+        return [base]
+    return [base] + [f for f in sorted(names) if f != base and f.startswith(stem + ".")]
+
+
+def delete_pin():
+    """The 4-digit PIN for Delete, read fresh from config.ini ([delete] pin = 1234)."""
+    u = configparser.ConfigParser(interpolation=None)
+    try:
+        u.read(CONFIG)
+        pin = u.get("delete", "pin", fallback="").strip()
+    except configparser.Error:
+        return ""
+    return pin if re.fullmatch(r"\d{4}", pin) else ""
+
+
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".smi")
 ENGLISH_WORDS = re.compile(r"\b(the|and|you|what|this|that|is|are|don't|i'm|it's|have|with)\b", re.I)
 
@@ -423,7 +457,7 @@ def pick_image(d, names, stem, n_videos):
     # leave out site adverts that come with downloads ("WWW.YIFY-TORRENTS.COM.jpg")
     imgs = [f for f in names if f.lower().endswith(IMAGE_EXT) and not f.startswith(".")
             and not re.search(r"www|\.(com|net|org|to)\b|torrent|yify|yts|rarbg|etrg|eztv|infoid|"
-                              r"proof|screens?(hot)?s?\b", f, re.I)]
+                              r"proof|screens?(hot)?s?\b|tech.?sheet", f, re.I)]
     if not imgs:
         return None
     low = {f.lower(): f for f in imgs}
@@ -594,8 +628,8 @@ def scan(cfg, prev=None):
                     st = os.stat(p)
                 except OSError:
                     continue
-                if st.st_size < cfg["min_size"]:
-                    continue
+                if st.st_size < cfg["min_size"] and not (is_home_movie(p) and st.st_size > 1024 * 1024):
+                    continue                # short clips are samples, except home movies
                 at = os.path.join(d, stem + ".actors.txt")
                 has_at = stem + ".actors.txt" in names
                 cast, directors, cast_mtime, tmdb, tmdb_year = folder_cast, [], None, None, None
@@ -878,6 +912,8 @@ class PopcornPi:
         self.ratings = self.db.ratings(self.user) if self.user else {}
         self.rate_idx = None                                  # movie the rating prompt is about
         self.renaming = None                                  # path of the home movie being renamed
+        self.deleting = None                                  # path of the video being deleted
+        self.pin_fails, self.pin_locked_until = 0, 0.0
         self.media = load_json(MEDIA_CACHE, {})               # path -> [size, length, subtitle tracks]
         self.media_busy = set()
         self.shift = 0                                        # 0 off, 1 next letter, 2 caps lock
@@ -897,6 +933,8 @@ class PopcornPi:
         self.sel_actor = None        # actor key while showing that actor's movies
         self.saved_query = ""
         self.nav_stack = []          # where Back returns to after opening an actor
+        self.yt_button = None        # (button, path) of the YouTube upload button shown
+        GLib.timeout_add_seconds(3, self.yt_tick)
         self.rows = []               # what each list row is: ("movie", idx, extra) / ("actor", key, None)
         self.player = None
         self.visible = False
@@ -986,7 +1024,7 @@ class PopcornPi:
     def scores_loaded(self, rt):
         if rt != self.rt:
             self.rt = rt
-            if not self.renaming:
+            if not self.renaming and not self.deleting:
                 self.refresh(keep_cursor=True)
         return False
 
@@ -1146,13 +1184,19 @@ class PopcornPi:
                 grid.attach(b, c, r, 1, 1)
                 cells.append(b)
             self.kb_cells.append(cells)
+        sym = []
+        for ch in ("-", "_", "&"):
+            b = self.button(ch, lambda _b, ch=ch: self.type_char(ch), "key")
+            grid.attach(b, len(sym), len(KEY_ROWS), 2, 1)
+            sym += [b] * 2
+        self.kb_cells.append(sym)
         last = []
         for label, fn, w in (("^", lambda *_: self.type_char("^"), 1),
                              ("Space", lambda *_: self.type_char(" "), 2),
                              ("⌫", lambda *_: self.delete_char(), 1),
                              ("Clear", lambda *_: self.clear_query(), 2)):
             b = self.button(label, fn, "key")
-            grid.attach(b, len(last), len(KEY_ROWS), w, 1)
+            grid.attach(b, len(last), len(KEY_ROWS) + 1, w, 1)
             last += [b] * w
         self.kb_cells.append(last)
         edit = []
@@ -1160,12 +1204,12 @@ class PopcornPi:
         for b, w in ((self.btn_shift, 2),
                      (self.button("◀", lambda *_: self.move_cursor(-1), "key"), 2),
                      (self.button("▶", lambda *_: self.move_cursor(1), "key"), 2)):
-            grid.attach(b, len(edit), len(KEY_ROWS) + 1, w, 1)
+            grid.attach(b, len(edit), len(KEY_ROWS) + 2, w, 1)
             edit += [b] * w
         self.kb_cells.append(edit)
         self.btn_dated = self.button(self.shelf_label(), lambda *_: self.shelf_ok(), "key")
         self.btn_dated.set_margin_top(10)
-        grid.attach(self.btn_dated, 0, len(KEY_ROWS) + 2, COLS, 1)
+        grid.attach(self.btn_dated, 0, len(KEY_ROWS) + 3, COLS, 1)
         self.kb_cells.append([self.btn_dated] * COLS)
         for r, cells in enumerate(self.kb_cells):
             for c, b in enumerate(cells):
@@ -1219,6 +1263,7 @@ class PopcornPi:
         dbox.pack_start(self.d_info, False, False, 0)
         dsw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         dsw.add(self.cast_box)
+        self.cast_box.set_focus_vadjustment(dsw.get_vadjustment())   # scroll to the highlighted button
         dbox.pack_start(dsw, True, True, 0)
         body.pack_start(dbox, False, False, 0)
         self.cast_buttons = []
@@ -1300,7 +1345,11 @@ class PopcornPi:
         old = self.current_row() if keep_cursor else None
         rows = []
         anchored = self.query.startswith("^")      # ^ = must start with what follows
-        if self.renaming:
+        if self.deleting:
+            rows = [("delyes", self.deleting, None), ("delno", self.deleting, None)]
+            self.qlabel.set_text("PIN to delete: " + "●" * len(self.query) + "○" * (4 - len(self.query)))
+            self.status.set_text("Type the 4-digit PIN · → then OK on Delete")
+        elif self.renaming:
             new = home_name(self.query, self.renaming)
             rows = ([("save", self.renaming, new)] if new else []) + [("cancel", self.renaming, None)]
             self.qlabel.set_text(self.qshow("Rename to: "))
@@ -1423,6 +1472,11 @@ class PopcornPi:
                                    f"{self.esc(extra)}"])
             elif kind == "cancel":
                 self.store.append(["<b>✖ Cancel</b>   <span foreground='#a0a0aa'>keep the old name</span>"])
+            elif kind == "delyes":
+                t = os.path.splitext(os.path.basename(ref))[0]
+                self.store.append([f"<span foreground='#ff6b6b'><b>🗑 Delete</b></span>   {self.esc(t)}"])
+            elif kind == "delno":
+                self.store.append(["<b>✖ Cancel</b>   <span foreground='#a0a0aa'>keep it</span>"])
             elif kind == "header":
                 n = len(self.actors[ref]["other"])
                 self.store.append([f"<span foreground='#a0a0aa'><b>Other films</b>   "
@@ -1518,9 +1572,15 @@ class PopcornPi:
                 b.get_child().set_xalign(0)
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
-            if not m.get("image") and sp and sp.get("pos"):
-                b = self.button(f"Picture: use the scene at {hms(sp['pos'])} (where you stopped)",
-                                lambda _b, mm=m, at=sp["pos"]: self.picture_from(mm, at), "cast")
+                b = self.button(self.yt_label(m["path"]), lambda _b, mm=m: self.yt_upload(mm), "cast")
+                b.get_child().set_xalign(0)
+                self.cast_box.pack_start(b, False, False, 0)
+                self.cast_buttons.append(b)
+                self.yt_button = (b, m["path"])
+            stop_at = (sp or {}).get("pos") or self.__dict__.get("last_stop", {}).get(m["path"])
+            if not m.get("image") and stop_at:
+                b = self.button(f"Picture: use the scene at {hms(stop_at)} (where you stopped)",
+                                lambda _b, mm=m, at=stop_at: self.picture_from(mm, at), "cast")
                 b.get_child().set_xalign(0)
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
@@ -1548,7 +1608,19 @@ class PopcornPi:
                 b.get_child().set_ellipsize(Pango.EllipsizeMode.END)
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
+            b = self.button("🔒  Delete…  ·  needs the PIN", lambda _b, mm=m: self.start_delete(mm), "cast")
+            b.get_child().set_xalign(0)
+            b.set_margin_top(14)
+            self.cast_box.pack_start(b, False, False, 0)
+            self.cast_buttons.append(b)
             self.cast_box.show_all()
+        elif kind in ("delyes", "delno"):
+            files = delete_plan(ref, self.cfg["extensions"])
+            self.d_title.set_text("Delete video")
+            self.d_info.set_text("These files go to the .deleted folder:\n\n"
+                                 + "\n".join("  " + f for f in files)
+                                 + "\n\nType the PIN, then OK on Delete." if kind == "delyes"
+                                 else "OK: keep it")
         elif kind in ("save", "cancel"):
             old = os.path.basename(ref)
             self.d_title.set_text("Rename home movie")
@@ -1651,10 +1723,155 @@ class PopcornPi:
             self.refresh(keep_cursor=True)
 
     # ---------------------------------------------------------- renaming home movies
+    # ---------------------------------------------------------- YouTube uploads
+    def yt_entry(self, path):
+        try:
+            st = os.stat(path)
+            with open(YT_STATE) as fh:
+                return json.load(fh).get("%d-%d" % (st.st_size, int(st.st_mtime))) or {}
+        except (OSError, ValueError):
+            return {}
+
+    def yt_label(self, path):
+        if not os.path.exists(YT_TOKEN):
+            return "YouTube: not set up yet"
+        e = self.yt_entry(path)
+        st = e.get("state")
+        if st == "done":
+            return "On YouTube (private) ✓  ·  uploaded " + e.get("uploaded", "")
+        if st == "uploading":
+            return "YouTube: uploading %d%%…" % e.get("progress", 0)
+        if st == "queued":
+            return "YouTube: " + (e.get("note") or "waiting to upload…")
+        if st == "failed":
+            return "YouTube upload failed  ·  OK to try again"
+        return "Upload to YouTube  ·  as a private video"
+
+    def yt_upload(self, m):
+        path = m["path"]
+        if not os.path.exists(YT_TOKEN):
+            self.status.set_text("YouTube isn't set up yet: it needs a one-time Google sign-in")
+            return
+        e = self.yt_entry(path)
+        if e.get("state") == "done":
+            self.status.set_text("Already on YouTube (private): youtu.be/" + e.get("id", ""))
+            return
+        if e.get("state") in ("queued", "uploading"):
+            return
+        subprocess.Popen(["/usr/bin/python3", "-I", YT_UPLOAD, "--queue", path],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        self.status.set_text(f"Uploading {m['title']} to YouTube (private) in the background")
+        if self.yt_button and self.yt_button[1] == path:
+            self.yt_button[0].set_label("YouTube: waiting to upload…")
+
+    def yt_tick(self):
+        if self.visible and self.yt_button and self.yt_button[0] in self.cast_buttons:
+            b, path = self.yt_button
+            new = self.yt_label(path)
+            if b.get_label() != new:
+                b.set_label(new)
+                b.get_child().set_xalign(0)
+        return True
+
+    # ---------------------------------------------------------------- delete
+    def start_delete(self, m):
+        if self.player is not None:
+            self.status.set_text("Stop the video first")
+            return
+        if not delete_pin():
+            self.status.set_text("No PIN set yet: add  pin = 1234  under [delete] in "
+                                 "~/.config/popcorn-pi/config.ini")
+            return
+        self.deleting = m["path"]
+        self.rename_saved = (self.mode, self.query, self.sel_actor)
+        self.mode, self.query, self.sel_actor = "title", "", None
+        self.refresh()
+        self.focus_kb()
+
+    def end_delete(self, gone=False):
+        mode, query, sel = getattr(self, "rename_saved", ("title", "", None))
+        self.deleting = None
+        self.mode, self.query, self.sel_actor = mode, query, sel
+        self.refresh()
+        self.tree.grab_focus()
+
+    def check_pin_and_delete(self, path):
+        now = time.time()
+        if now < self.pin_locked_until:
+            self.status.set_text(f"Too many wrong PINs: try again in {int(self.pin_locked_until - now) // 60 + 1} min")
+            return
+        pin = delete_pin()
+        if len(self.query) != 4:
+            self.status.set_text("Type all 4 digits of the PIN first")
+            return
+        if not pin or not hmac.compare_digest(self.query, pin):
+            self.pin_fails += 1
+            self.set_q("", 0)
+            if self.pin_fails >= 3:
+                self.pin_fails, self.pin_locked_until = 0, now + 300
+                log("delete: 3 wrong PINs, locked for 5 minutes")
+                self.end_delete()
+                self.status.set_text("Wrong PIN 3 times: Delete is locked for 5 minutes")
+            else:
+                self.refresh(keep_cursor=True)
+                self.status.set_text(f"Wrong PIN ({3 - self.pin_fails} tries left)")
+            return
+        self.pin_fails = 0
+        self.do_delete(path)
+
+    def do_delete(self, path):
+        """Move the video and the files named after it to <library folder>/.deleted/DATE/.
+        Nothing is erased: the files can be moved back by hand."""
+        m = next((x for x in self.items if x["path"] == path), None)
+        if self.player is not None or m is None or not os.path.isfile(path):
+            self.status.set_text("Can't delete that now")
+            self.end_delete()
+            return
+        d = os.path.dirname(path)
+        dest = os.path.join(m.get("root") or d, ".deleted", time.strftime("%Y-%m-%d"))
+        moved = []
+        try:
+            os.makedirs(dest, exist_ok=True)
+            for f in delete_plan(path, self.cfg["extensions"]):
+                target, n = os.path.join(dest, f), 1
+                while os.path.lexists(target):
+                    n += 1
+                    target = os.path.join(dest, f"{n}-{f}")
+                os.rename(os.path.join(d, f), target)
+                moved.append((os.path.join(d, f), target))
+        except OSError as e:
+            for a, b in reversed(moved):
+                try:
+                    os.rename(b, a)
+                except OSError:
+                    pass
+            log("delete failed:", path, e)
+            self.status.set_text(f"Delete failed: {e.strerror or e}")
+            self.end_delete()
+            return
+        with open(os.path.expanduser("~/popcorn-deleted.txt"), "a") as fh:
+            for a, b in moved:
+                fh.write(f"{time.strftime('%F %T')}\t{a}\t{b}\n")
+        log("deleted (moved to .deleted):", path, f"({len(moved)} files)")
+        had_copies = bool(m.get("copies"))
+        self.items = [x for x in self.items if x["path"] != path]
+        self.end_delete()
+        self.status.set_text(f"Deleted {m['title']}")
+        if had_copies:
+            self.rescan()                     # another copy of it takes its place
+        else:
+            snapshot = [{k: v for k, v in x.items() if not k.startswith("_")} for x in self.items]
+            threading.Thread(target=save_json, args=(LIBRARY_CACHE, snapshot), daemon=True).start()
+            self.refresh()
+
     def start_rename(self, m):
         self.renaming = m["path"]
         self.rename_saved = (self.mode, self.query, self.sel_actor)
         self.mode, self.query, self.sel_actor = "title", "", None
+        stem = os.path.splitext(os.path.basename(m["path"]))[0]
+        name = " ".join(HOME_DATE.sub(" ", stem).split())     # the date is added back on Save
+        self.set_q(name, len(name))
         self.refresh()
         self.focus_kb()
 
@@ -1945,6 +2162,7 @@ class PopcornPi:
     # ------------------------------------------------------------- actions
     def set_mode(self, mode):
         self.renaming = None
+        self.deleting = None
         self.nav_stack = []
         if self.shelf:
             self.set_shelf(None)
@@ -1959,6 +2177,11 @@ class PopcornPi:
         if ch == " " and (pos == 0 or self.query[pos - 1] == " "):
             return
         if ch == "^" and self.renaming:
+            return
+        if self.deleting:                   # the PIN: digits only, 4 at most
+            if ch.isdigit() and len(self.query) < 4:
+                self.set_q(self.query + ch, len(self.query) + 1)
+                self.refresh(keep_cursor=True)
             return
         if ch == "^":                   # "starts with": always goes at the front
             if not self.query.startswith("^"):
@@ -2041,6 +2264,19 @@ class PopcornPi:
             out = [i for i, m in enumerate(items)
                    if is_home_movie(m["path"]) and NUMBER_NAME.fullmatch(name(m))]
             return sorted(out, key=lambda i: name(items[i]))
+        if sh == "recent":
+            # everything watched, newest first (a second copy counts for its movie)
+            idx = {}
+            for i, m in enumerate(items):
+                idx.setdefault(m["path"], i)
+                for c in m.get("copies") or []:
+                    idx.setdefault(c["path"], i)
+            best = {}
+            for p, (t, _n) in self.watched.items():
+                i = idx.get(p)
+                if i is not None and t and t > best.get(i, 0):
+                    best[i] = t
+            return sorted(best, key=lambda i: -best[i])
         if sh == "auto":
             out = [i for i, m in enumerate(items) if not m.get("image")]
             return sorted(out, key=lambda i: sort_key(items[i]["title"]))
@@ -2132,6 +2368,12 @@ class PopcornPi:
         kind, ref, _ = row
         if kind in ("header", "film"):
             return                          # not in the library: nothing to play
+        if kind == "delyes":
+            self.check_pin_and_delete(ref)
+            return
+        if kind == "delno":
+            self.end_delete()
+            return
         if kind == "save":
             self.finish_rename(ref, row[2])
             return
@@ -2235,11 +2477,7 @@ class PopcornPi:
         self.show_menu()
         self.refresh(keep_cursor=True)
         self.tree.grab_focus()
-        if done and self.user:
-            idx = next((i for i, m in enumerate(self.items) if m["path"] == ended_path
-                        or any(c["path"] == ended_path for c in m.get("copies") or [])), None)
-            if idx is not None:
-                self.ask_rating(idx)
+        # no rating pop-up after a movie: rate it from the details panel instead
         return False
 
     # resume support: VLC's position over MPRIS (session D-Bus)
@@ -2292,6 +2530,9 @@ class PopcornPi:
         if not self.playing_path or not self.cur_pos:
             return
         pos, length = self.cur_pos
+        if final and pos >= 1:
+            # where it was last stopped, even in the first minute: for "Picture: use the scene"
+            self.__dict__.setdefault("last_stop", {})[self.playing_path] = round(pos)
         before = self.positions.get(self.playing_path)
         if finished(pos, length) or (pos < 60 and final):
             self.positions.pop(self.playing_path, None)      # watched (or barely started)
@@ -2354,6 +2595,9 @@ class PopcornPi:
         self.tree.grab_focus()
 
     def back(self, region):
+        if self.deleting and not self.query and region in ("kb", "list"):
+            self.end_delete()
+            return
         if self.renaming and not self.query and region in ("kb", "list"):
             self.end_rename()
             return

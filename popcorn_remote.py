@@ -5,7 +5,8 @@ The Pi's kernel turns CEC remote buttons from the TV into key events on
 /dev/input/event0 ("vc4-hdmi-0"). This service decides where they go:
 
   * VLC playing     -> VLC (MPRIS): OK play/pause, Right/Left +/-10 s,
-                       Up/Down +/-60 s, Back = stop and return to the menu
+                       Up = time banner (played, left, length), Down = hide it,
+                       Back = stop and return to the menu
                        (for a movie started from the menu; otherwise Back
                        leaves fullscreen, or stops).
   * menu on screen  -> the menu, over its control socket.
@@ -42,8 +43,9 @@ RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 SOCK = os.path.join(RUNTIME, "popcorn-pi.sock")
 LAUNCHER = os.path.join(HOME, "bin", "popcorn-pi")
 LONG_PRESS = 1.5
-MOUSE_START = 3          # pointer pixels per step when an arrow is first pressed
-MOUSE_MAX = 36           # ... growing to this after about a second held
+MOUSE_START = 1          # pointer pixels per step when an arrow is first pressed
+MOUSE_MAX = 14           # ... growing to this while the arrow is held
+MOUSE_RAMP = 2.0         # seconds held to reach MOUSE_MAX
 MOUSE_TICK = 0.016       # seconds between steps while an arrow is held
 MOUSE_RELEASE = 0.6      # stop if the TV sends no repeat or release for this long
 
@@ -123,7 +125,7 @@ class Pointer:
             return 0.5
         if now >= self.next:
             held = now - self.since
-            step = int(min(MOUSE_MAX, MOUSE_START + (MOUSE_MAX - MOUSE_START) * held))
+            step = int(min(MOUSE_MAX, MOUSE_START + (MOUSE_MAX - MOUSE_START) * held / MOUSE_RAMP))
             dx, dy = self.MOVES[self.dir]
             self.mouse.write(e.EV_REL, e.REL_X, dx * step)
             self.mouse.write(e.EV_REL, e.REL_Y, dy * step)
@@ -204,6 +206,25 @@ def vlc_back(from_menu):
     return "stop"
 
 
+BANNER = os.path.join(HOME, "popcorn-pi", "popcorn_banner.py")
+
+
+def banner_show():
+    """Up while playing: the time banner along the bottom (played / left / length)."""
+    env = dict(os.environ)
+    env.setdefault("WAYLAND_DISPLAY", "wayland-0")      # the desktop's display
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={RUNTIME}/bus")
+    subprocess.Popen(["/usr/bin/python3", "-I", BANNER], stdin=subprocess.DEVNULL, env=env,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return "time banner on"
+
+
+def banner_hide():
+    subprocess.run(["/usr/bin/python3", "-I", BANNER, "--stop"], timeout=10,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return "time banner off"
+
+
 def vlc_key(name, from_menu):
     small, big = jumps()
     acts = {
@@ -212,7 +233,7 @@ def vlc_key(name, from_menu):
         "STOP": lambda: dbus(f"{PLAYER}.Stop"),
         "RIGHT": lambda: seek(small), "FF": lambda: seek(small),
         "LEFT": lambda: seek(-small), "REW": lambda: seek(-small),
-        "UP": lambda: seek(big), "DOWN": lambda: seek(-big),
+        "UP": banner_show, "DOWN": banner_hide,
         "BACK": lambda: vlc_back(from_menu),
     }
     if name in acts:
