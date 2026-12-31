@@ -896,6 +896,7 @@ class PopcornPi:
         self.query = ""
         self.sel_actor = None        # actor key while showing that actor's movies
         self.saved_query = ""
+        self.nav_stack = []          # where Back returns to after opening an actor
         self.rows = []               # what each list row is: ("movie", idx, extra) / ("actor", key, None)
         self.player = None
         self.visible = False
@@ -1048,6 +1049,11 @@ class PopcornPi:
         self.win.connect("delete-event", lambda *a: (self.hide_menu(), True)[1])
         self.win.connect("key-press-event", self.on_key)
         self.win.set_property("focus-visible", True)
+        # no mouse pointer over the menu; it comes back while a real mouse moves (VNC)
+        self.cursor_timer = None
+        self.win.add_events(Gdk.EventMask.POINTER_MOTION_MASK)
+        self.win.connect("realize", lambda *_a: self.hide_cursor())
+        self.win.connect("motion-notify-event", self.on_motion)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=18)
         self.win.add(outer)
@@ -1234,9 +1240,29 @@ class PopcornPi:
         self.win.fullscreen()
         self.win.present()
         self.visible = True
+        self.shown_at = time.monotonic()
+        self.hide_cursor()
         if self.region(self.win.get_focus()) is None or not getattr(self, "_shown", False):
             self._shown = True
             self.focus_kb()
+
+    def hide_cursor(self, *_a):
+        self.cursor_timer = None
+        gw = self.win.get_window()
+        if gw is not None:
+            gw.set_cursor(Gdk.Cursor.new_for_display(gw.get_display(), Gdk.CursorType.BLANK_CURSOR))
+        return False
+
+    def on_motion(self, _w, _ev):
+        gw = self.win.get_window()
+        if gw is None or time.monotonic() - getattr(self, "shown_at", 0) < 1.5:
+            return False                                # the menu just appeared under it
+        if self.cursor_timer is None:
+            gw.set_cursor(None)                         # the normal pointer
+        else:
+            GLib.source_remove(self.cursor_timer)
+        self.cursor_timer = GLib.timeout_add_seconds(3, self.hide_cursor)
+        return False
 
     def hide_menu(self):
         self.win.hide()
@@ -1369,7 +1395,16 @@ class PopcornPi:
                 rows = [("actor", k, None) for k in ks[:300]]
                 self.status.set_text(f"{len(ks)} actors and directors match")
             else:
-                self.status.set_text(f"Type part of a name · {len(self.actors)} actors and directors")
+                # nothing typed: favourite actors first (most liked movies, then most videos)
+                fav = self.fav_actors()
+                ks = sorted((k for k in fav if k in self.actors),
+                            key=lambda k: (-fav[k], -len(self.actors[k]["movies"]), k))[:60]
+                rows = [("actor", k, None) for k in ks]
+                who = self.user or "anyone"
+                self.status.set_text(
+                    (f"{len(ks)} favourite actors (from movies {who} rated 3–5 stars)"
+                     if ks else "Rate movies 3–5 stars to see favourite actors here")
+                    + f" · type to search all {len(self.actors)}")
             self.qlabel.set_text(self.qshow("Search actors: "))
         self.rows = rows
         self.tree.set_model(None)
@@ -1910,6 +1945,7 @@ class PopcornPi:
     # ------------------------------------------------------------- actions
     def set_mode(self, mode):
         self.renaming = None
+        self.nav_stack = []
         if self.shelf:
             self.set_shelf(None)
         self.mode, self.sel_actor, self.query = mode, None, ""
@@ -1918,6 +1954,7 @@ class PopcornPi:
     def type_char(self, ch):
         if self.sel_actor:
             self.sel_actor, self.query = None, self.saved_query
+            self.nav_stack = []
         pos = self.qcur()
         if ch == " " and (pos == 0 or self.query[pos - 1] == " "):
             return
@@ -2017,14 +2054,7 @@ class PopcornPi:
         if sh == "fav":
             # favourite actors: the main cast of movies rated 3-5 stars (by the person
             # picked under Who, or by anyone); then their movies Rotten Tomatoes rates highly
-            if self.user:
-                liked = {p for p, n in self.ratings.items() if n >= 3}
-            else:
-                liked = {p for (p,) in self.db.db.execute("SELECT path FROM ratings WHERE stars >= 3")}
-            favs = set()
-            for m in items:
-                if m["path"] in liked or any(c["path"] in liked for c in m.get("copies") or []):
-                    favs |= {key(n) for n, _c in (m.get("cast") or [])[:FAV_CAST]}
+            favs = set(self.fav_actors())
             out = []
             for i, m in enumerate(items):
                 rt = self.rt_of(m)
@@ -2035,15 +2065,62 @@ class PopcornPi:
             return [i for *_x, i in sorted(out)]
         return list(range(len(items)))
 
+    def fav_actors(self):
+        """{actor key: how many of the liked movies they're in}: the main cast of movies
+        rated 3-5 stars by the person picked under Who (or by anyone, for Everyone)."""
+        if self.user:
+            liked = {p for p, n in self.ratings.items() if n >= 3}
+        else:
+            liked = {p for (p,) in self.db.db.execute("SELECT path FROM ratings WHERE stars >= 3")}
+        count = {}
+        for m in self.items:
+            if m["path"] in liked or any(c["path"] in liked for c in m.get("copies") or []):
+                for k in {key(n) for n, _c in (m.get("cast") or [])[:FAV_CAST]}:
+                    if k:
+                        count[k] = count.get(k, 0) + 1
+        return count
+
     def clear_query(self):
         self.query, self.sel_actor = "", None
+        self.nav_stack = []
         self.refresh()
+
+    def snapshot(self):
+        """What's on screen now: list, search, actor and highlighted row."""
+        row = self.current_row()
+        at = None
+        if row and row[0] == "movie":
+            at = ("movie", self.items[row[1]]["path"])
+        elif row and row[0] == "actor":
+            at = ("actor", row[1])
+        return (self.mode, self.query, self.sel_actor, self.shelf, at)
+
+    def restore(self, snap):
+        mode, query, sel, shelf, at = snap
+        if shelf != self.shelf:
+            self.shelf = shelf
+            self.btn_dated.set_label(self.shelf_label())
+            ctx = self.btn_dated.get_style_context()
+            (ctx.add_class if shelf else ctx.remove_class)("mode-on")
+        self.mode, self.query, self.sel_actor = mode, query, sel
+        self.refresh()
+        if at:
+            for j, r in enumerate(self.rows):
+                if (at[0] == "movie" and r[0] == "movie" and self.items[r[1]]["path"] == at[1]) or \
+                   (at[0] == "actor" and r[0] == "actor" and r[1] == at[1]):
+                    self.tree.set_cursor(Gtk.TreePath(j), None, False)
+                    self.tree.scroll_to_cell(Gtk.TreePath(j), None, True, 0.3, 0)
+                    break
+        self.tree.grab_focus()
 
     def show_actor(self, k):
         if k not in self.actors:
             return
         if not self.sel_actor:
             self.saved_query = self.query if self.mode == "actor" else ""
+        # Back returns here: the title search, the actor search, or the actor whose
+        # movie this actor was picked from, with the same row highlighted
+        self.nav_stack = (self.nav_stack + [self.snapshot()])[-20:]
         self.mode, self.sel_actor = "actor", k
         self.refresh()
         self.tree.grab_focus()
@@ -2280,7 +2357,9 @@ class PopcornPi:
         if self.renaming and not self.query and region in ("kb", "list"):
             self.end_rename()
             return
-        if self.sel_actor:
+        if self.sel_actor and self.nav_stack:
+            self.restore(self.nav_stack.pop())
+        elif self.sel_actor:
             self.sel_actor, self.query = None, self.saved_query
             self.refresh()
             self.tree.grab_focus()
@@ -2526,6 +2605,9 @@ class PopcornPi:
             self.rescan()
             return "ok"
         if op == "key" and len(parts) in (2, 3) and parts[1] in ("UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK"):
+            if self.cursor_timer is not None:           # remote in use: pointer away now
+                GLib.source_remove(self.cursor_timer)
+                self.hide_cursor()
             if self.visible and self.player is None:
                 self.nav(parts[1], held=parts[2:] == ["hold"])
             return self.state()
