@@ -693,7 +693,7 @@ def grab_frame(video, out, at=FRAME_AT):
     """A picture from `at` seconds into the video (the first frame if it's shorter)."""
     os.makedirs(FRAMES, exist_ok=True)
     tmp = out + ".tmp.jpg"
-    for at in (int(at), 0):
+    for at in (round(at, 2), 0):
         try:
             subprocess.run(["ffmpeg", "-v", "error", "-ss", str(at), "-i", video, "-frames:v", "1",
                             "-vf", "scale=640:-2", "-y", tmp], capture_output=True, timeout=60)
@@ -1577,7 +1577,8 @@ class PopcornPi:
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
                 self.yt_button = (b, m["path"])
-            stop_at = (sp or {}).get("pos") or self.__dict__.get("last_stop", {}).get(m["path"])
+            # last_stop is newer and more exact; the resume point is what's left after a restart
+            stop_at = self.__dict__.get("last_stop", {}).get(m["path"]) or (sp or {}).get("pos")
             if not m.get("image") and stop_at:
                 b = self.button(f"Picture: use the scene at {hms(stop_at)} (where you stopped)",
                                 lambda _b, mm=m, at=stop_at: self.picture_from(mm, at), "cast")
@@ -1950,6 +1951,7 @@ class PopcornPi:
                     nb = dict(moves).get(os.path.basename(m["image"]))
                     if nb:
                         m["image"] = os.path.join(d, nb)
+        self.move_picture(old, new)
         log("renamed home movie:", old, "->", new, f"({len(done)} files)")
         self.status.set_text(f"Renamed to {os.path.splitext(moves[0][1])[0]}")
         for m in self.items:                  # update just this entry: a full rescan stalls the menu
@@ -1959,6 +1961,24 @@ class PopcornPi:
         snapshot = [{k: v for k, v in m.items() if not k.startswith("_")} for m in self.items]
         threading.Thread(target=save_json, args=(LIBRARY_CACHE, snapshot), daemon=True).start()
         self.end_rename(new)
+
+    def move_picture(self, old, new):
+        """After a rename: keep the picture taken from the video (it's filed under the
+        video's path), where it was last stopped, and its length and subtitle tracks."""
+        for m in self.items:
+            if m["path"] == new:
+                src, dst = frame_path(old, m["size"]), frame_path(new, m["size"])
+                try:
+                    os.replace(src, dst)
+                except FileNotFoundError:
+                    pass                          # it has a poster, or no picture was made yet
+                except OSError as e:
+                    log("rename: can't keep the picture:", new, e)
+                self.img_cache.pop(src, None)
+                self.img_cache.pop(dst, None)
+        for known in (self.media, self.__dict__.get("last_stop", {})):
+            if old in known:
+                known[new] = known.pop(old)
 
     def restart(self):
         """Close the menu and start it again (picks up a new version, clears a stuck menu).
@@ -2452,14 +2472,14 @@ class PopcornPi:
         GLib.timeout_add(250, self.watch_player, self.play_gen)
 
     def watch_player(self, gen=None):
-        """Every 250 ms: notice VLC closing quickly; every 2 s: read its position."""
+        """Every 250 ms: notice VLC closing, and read its position so that Back saves the
+        moment it was pressed. (Every 2 s while VLC isn't answering.)"""
         if gen is not None and gen != getattr(self, "play_gen", 0):
             return False                    # an older movie's timer
         if self.player is not None and self.player.poll() is None:
             now = time.monotonic()
-            if now - self.pos_t >= 2:
-                self.pos_t = now
-                self.track_position()
+            if now >= self.pos_t:
+                self.pos_t = now + (0 if self.track_position() else 2 if self.cur_pos else 0.5)
             if now - self.pos_saved_t > 10:
                 self.save_position()
             return True
@@ -2511,28 +2531,36 @@ class PopcornPi:
                               "(v)")[0]
 
     def track_position(self):
+        """Read VLC's position into cur_pos; True if it gave one."""
         if self.player is None:
-            return
+            return False
         if self.player_bus is None:
             self.player_bus = self.find_player_bus()
             if self.player_bus is None:
-                return
+                return False
         try:
             pos = self.player_prop("Position") / 1e6
-            length = (self.player_prop("Metadata").get("mpris:length") or 0) / 1e6
+            if pos <= 0:            # VLC says 0 while it's opening or closing: not a real place
+                return False
+            length = self.cur_pos[1] if self.cur_pos else \
+                (self.player_prop("Metadata").get("mpris:length") or 0) / 1e6
         except (GLib.Error, AttributeError, TypeError):
-            return
+            return False
         if length > 0:
             self.cur_pos = (pos, length)
+        return length > 0
 
     def save_position(self, final=False):
         self.pos_saved_t = time.monotonic()
         if not self.playing_path or not self.cur_pos:
+            if final and self.watch_id:       # closed before it got going: keep the resume point
+                self.db.end_watch(self.watch_id, None, None, False)
+                self.watch_id = None
             return
         pos, length = self.cur_pos
         if final and pos >= 1:
             # where it was last stopped, even in the first minute: for "Picture: use the scene"
-            self.__dict__.setdefault("last_stop", {})[self.playing_path] = round(pos)
+            self.__dict__.setdefault("last_stop", {})[self.playing_path] = pos
         before = self.positions.get(self.playing_path)
         if finished(pos, length) or (pos < 60 and final):
             self.positions.pop(self.playing_path, None)      # watched (or barely started)
