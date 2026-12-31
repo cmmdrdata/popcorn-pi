@@ -35,6 +35,12 @@ CONFIG_DIR = os.path.join(HOME, ".config", "popcorn-pi")
 CONFIG = os.path.join(CONFIG_DIR, "config.ini")
 CACHE_DIR = os.path.join(HOME, ".cache", "popcorn-pi")
 LIBRARY_CACHE = os.path.join(CACHE_DIR, "library.json")
+# other films of each movie's top-billed actors, written by find_actors.py --filmographies
+FILMOGRAPHIES = os.path.join(HOME, ".cache", "find_actors", "filmographies.json")
+ACTOR_PHOTOS = os.path.join(HOME, ".cache", "find_actors", "photos")      # <TMDb person id>.jpg
+# credits that aren't real roles (same list as find_actors.py; older stored data may still have them)
+NOT_A_ROLE = re.compile(r"^(self|himself|herself|themselves|narrator)\b|archive (footage|sound|recording)|"
+                        r"\(uncredited\)", re.I)
 HISTORY = os.path.join(CACHE_DIR, "history.json")
 POSITIONS = os.path.join(CACHE_DIR, "positions.json")     # old JSON files, moved into DB
 DB = os.path.join(HOME, ".local", "share", "popcorn-pi", "popcorn.db")
@@ -225,6 +231,23 @@ def read_actors_txt(path):
     except OSError:
         pass
     return cast
+
+
+def read_tmdb_id(path):
+    """The TMDb movie id on a cast file's first line ('... - TMDb movie/9506'), as a string."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            m = re.search(r"TMDb movie/(\d+)", f.readline())
+            return m.group(1) if m else None
+    except OSError:
+        return None
+
+
+def load_filmographies():
+    f = load_json(FILMOGRAPHIES, {})
+    if not isinstance(f, dict) or f.get("version") != 1:
+        return {"movies": {}, "people": {}}
+    return f
 
 
 def read_directors(path):
@@ -432,17 +455,17 @@ def scan(cfg, prev=None):
                     continue
                 at = os.path.join(d, stem + ".actors.txt")
                 has_at = stem + ".actors.txt" in names
-                cast, directors, cast_mtime = folder_cast, [], None
+                cast, directors, cast_mtime, tmdb = folder_cast, [], None, None
                 if has_at:
                     try:
                         cast_mtime = os.stat(at).st_mtime_ns
                     except OSError:
                         cast_mtime = None
                     old = prev.get(p)
-                    if old and cast_mtime and old.get("cast_mtime") == cast_mtime:
-                        cast, directors = old.get("cast", []), old.get("directors", [])
+                    if old and cast_mtime and old.get("cast_mtime") == cast_mtime and "tmdb" in old:
+                        cast, directors, tmdb = old.get("cast", []), old.get("directors", []), old["tmdb"]
                     else:
-                        cast, directors = read_actors_txt(at), read_directors(at)
+                        cast, directors, tmdb = read_actors_txt(at), read_directors(at), read_tmdb_id(at)
                 title, year = display_title(stem)
                 title = with_part(title, stem)
                 if year is None:            # "A Christmas Story (1983)/A Christmas Story.mp4"
@@ -451,6 +474,7 @@ def scan(cfg, prev=None):
                         year = fy
                 here.append({"path": p, "title": title, "year": year, "size": st.st_size,
                              "cast": cast, "directors": directors, "cast_mtime": cast_mtime,
+                             "tmdb": tmdb,
                              "root": root,
                              "added": int(st.st_mtime)})
             label = folder_label(d, root) if len(here) > 1 else None
@@ -636,6 +660,7 @@ class PopcornPi:
     def __init__(self, start_hidden=False):
         self.cfg = load_config()
         self.items = load_json(LIBRARY_CACHE, [])
+        self.filmo = load_filmographies()
         self.db = Store()
         self.history = self.db.history()
         self.positions = self.db.positions()
@@ -706,9 +731,32 @@ class PopcornPi:
                     continue
                 roles[k] = [name, False, char]
             for k, (name, directed, char) in roles.items():
-                a = self.actors.setdefault(k, {"name": name, "movies": []})
+                a = self.actors.setdefault(k, {"name": name, "movies": [], "other": []})
                 a["movies"].append((i, (DIRECTOR + ("|" + char if char else "")) if directed else char))
         self.actor_keys = sorted(self.actors)
+        self.index_other_films()
+
+    def index_other_films(self):
+        """Each actor's films that aren't in the library, from find_actors --filmographies:
+        [(title, year, character), ...], newest first."""
+        movies, people = self.filmo.get("movies", {}), self.filmo.get("people", {})
+        lib_ids = {m["tmdb"] for m in self.items if m.get("tmdb")}
+        lib_titles = {(sort_key(m["title"]), m["year"]) for m in self.items}
+        pid_of = {}                          # actor key -> TMDb person id
+        for mid in lib_ids:
+            for pid, name in movies.get(mid, {}).get("people", []):
+                pid_of.setdefault(key(name), str(pid))
+        try:
+            have = set(os.listdir(ACTOR_PHOTOS))
+        except OSError:
+            have = set()
+        for k, a in self.actors.items():
+            pid = pid_of.get(k)
+            a["photo"] = os.path.join(ACTOR_PHOTOS, pid + ".jpg") if pid and pid + ".jpg" in have else None
+            p = people.get(pid, {})
+            a["other"] = [(t, y, ch) for fid, t, y, ch in p.get("films", [])
+                          if str(fid) not in lib_ids and (sort_key(t), y) not in lib_titles
+                          and not NOT_A_ROLE.search(ch or "")]
 
     def rescan(self, *_):
         if self.scanning:
@@ -725,12 +773,18 @@ class PopcornPi:
             except Exception as e:  # never take the menu down over a scan problem
                 log("scan failed:", e)
                 items = None
-            GLib.idle_add(self.scan_done, items)
+            filmo = load_filmographies()
+            GLib.idle_add(self.scan_done, items, filmo)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def scan_done(self, items):
+    def scan_done(self, items, filmo=None):
         self.scanning = False
+        if filmo is not None:
+            self.filmo = filmo
+        if items is None and filmo is not None:
+            self.index_other_films()
+            self.refresh(keep_cursor=True)
         if items is not None:
             self.items = items
             save_json(LIBRARY_CACHE, [{k: v for k, v in m.items() if not k.startswith("_")}
@@ -979,8 +1033,14 @@ class PopcornPi:
             rows = [("movie", i, role(c)) for i, c in ms]
             if len(self.unique_movies(self.sel_actor)) > 1:
                 rows.insert(0, ("shuffle", self.sel_actor, None))
+            other = a.get("other") or []
+            if other:
+                rows.append(("header", self.sel_actor, None))
+                rows += [("film", self.sel_actor, j) for j in range(len(other))]
             self.qlabel.set_text(f"Movies with {a['name']}")
-            self.status.set_text(f"{len(a['movies'])} videos · Back: actor list")
+            self.status.set_text(f"{len(a['movies'])} videos"
+                                 + (f" · {len(other)} other films" if other else "")
+                                 + " · Back: actor list")
         else:
             toks = key(self.query).split()
             if toks:
@@ -1006,6 +1066,15 @@ class PopcornPi:
                 n = len(self.unique_movies(ref))
                 self.store.append([f"<span foreground='#f5c518'><b>Shuffle play</b></span>   "
                                    f"<span foreground='#a0a0aa'>all {n} videos in random order</span>"])
+            elif kind == "header":
+                n = len(self.actors[ref]["other"])
+                self.store.append([f"<span foreground='#a0a0aa'><b>Other films</b>   "
+                                   f"{n} not in your library</span>"])
+            elif kind == "film":
+                t, y, ch = self.actors[ref]["other"][extra]
+                self.store.append([f"<span foreground='#8a8a94'>{self.esc(t)}"
+                                   + (f" ({y})" if y else "") + "</span>"
+                                   + (f"   <span foreground='#6a6a74'>as {self.esc(ch)}</span>" if ch else "")])
             else:
                 a = self.actors[ref]
                 n = len(a["movies"])
@@ -1041,7 +1110,8 @@ class PopcornPi:
             self.d_info.set_text("")
             return
         kind, ref, _ = row
-        self.show_image(self.items[ref].get("image") if kind == "movie" else None)
+        self.show_image(self.items[ref].get("image") if kind == "movie"
+                        else (self.actors.get(ref) or {}).get("photo"))
         if kind == "movie":
             m = self.items[ref]
             self.d_title.set_text(m["title"] + (f" ({m['year']})" if m["year"] else ""))
@@ -1073,6 +1143,17 @@ class PopcornPi:
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
             self.cast_box.show_all()
+        elif kind in ("header", "film"):
+            a = self.actors[ref]
+            if kind == "header":
+                self.d_title.set_text("Other films")
+                self.d_info.set_text(f"Films with {a['name']} that aren't in your library "
+                                     "(from TMDb). They can't be played here.")
+            else:
+                t, y, ch = a["other"][row[2]]
+                self.d_title.set_text(t + (f" ({y})" if y else ""))
+                self.d_info.set_text((f"{a['name']} as {ch}\n\n" if ch else f"With {a['name']}\n\n")
+                                     + "Not in your library")
         elif kind == "shuffle":
             a = self.actors[ref]
             n = len(self.unique_movies(ref))
@@ -1162,6 +1243,8 @@ class PopcornPi:
         if row is None:
             return
         kind, ref, _ = row
+        if kind in ("header", "film"):
+            return                          # not in the library: nothing to play
         if kind == "actor":
             self.show_actor(ref)
         elif kind == "shuffle":
