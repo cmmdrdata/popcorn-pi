@@ -9,8 +9,12 @@ The Pi's kernel turns CEC remote buttons from the TV into key events on
                        (for a movie started from the menu; otherwise Back
                        leaves fullscreen, or stops).
   * menu on screen  -> the menu, over its control socket.
-  * desktop         -> the desktop, as normal; holding Back for 2 seconds
-                       opens the menu.
+  * desktop         -> a mouse: arrows move the pointer (faster the longer
+                       they're held), OK = left click, a quick tap of Back =
+                       Esc; holding Back for 2 seconds opens the menu.
+                       Needs /dev/uinput writable by the input group
+                       (deploy/99-popcorn-uinput.rules); without it the keys
+                       go to the desktop as before.
 
 Jump times come from ~/.config/popcorn-pi/config.ini ([player] jump_small,
 jump_big). Only controls VLC and the menu; never touches files.
@@ -38,6 +42,10 @@ RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
 SOCK = os.path.join(RUNTIME, "popcorn-pi.sock")
 LAUNCHER = os.path.join(HOME, "bin", "popcorn-pi")
 LONG_PRESS = 1.5
+MOUSE_START = 3          # pointer pixels per step when an arrow is first pressed
+MOUSE_MAX = 36           # ... growing to this after about a second held
+MOUSE_TICK = 0.016       # seconds between steps while an arrow is held
+MOUSE_RELEASE = 0.6      # stop if the TV sends no repeat or release for this long
 
 NAMES = {e.KEY_UP: "UP", e.KEY_DOWN: "DOWN", e.KEY_LEFT: "LEFT", e.KEY_RIGHT: "RIGHT",
          e.KEY_OK: "OK", e.KEY_ENTER: "OK", e.KEY_SELECT: "OK",
@@ -60,6 +68,68 @@ def jumps():
     except (configparser.Error, ValueError):
         pass
     return small, big
+
+
+# ------------------------------------------------------------- desktop mouse
+class Pointer:
+    """A virtual mouse (and Esc key) driven by the remote's arrows while on the desktop."""
+    MOVES = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
+
+    def __init__(self):
+        self.mouse = self.keys = None
+        self.dir, self.since, self.seen, self.next = None, 0.0, 0.0, 0.0
+        try:
+            self.mouse = evdev.UInput({e.EV_REL: [e.REL_X, e.REL_Y],
+                                       e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT]},
+                                      name="popcorn-remote-mouse")
+            self.keys = evdev.UInput({e.EV_KEY: [e.KEY_ESC]}, name="popcorn-remote-keys")
+            log("desktop mouse ready")
+        except (OSError, evdev.uinput.UInputError) as ex:
+            log("no desktop mouse (%s): remote keys go to the desktop as before" % ex)
+
+    @property
+    def ok(self):
+        return self.mouse is not None
+
+    def key(self, name, value):
+        now = time.monotonic()
+        if name in self.MOVES:
+            if value == 1:
+                self.dir, self.since, self.seen, self.next = name, now, now, now
+            elif value == 2 and self.dir == name:
+                self.seen = now
+            elif value == 0 and self.dir == name:
+                self.dir = None
+        elif name == "OK" and value == 1:
+            for v in (1, 0):
+                self.mouse.write(e.EV_KEY, e.BTN_LEFT, v)
+                self.mouse.syn()
+
+    def esc(self):
+        for v in (1, 0):
+            self.keys.write(e.EV_KEY, e.KEY_ESC, v)
+            self.keys.syn()
+
+    def stop(self):
+        self.dir = None
+
+    def tick(self):
+        """Move the pointer if an arrow is held; returns how long select() may wait."""
+        if not self.dir:
+            return 0.5
+        now = time.monotonic()
+        if now - self.seen > MOUSE_RELEASE:
+            self.dir = None
+            return 0.5
+        if now >= self.next:
+            held = now - self.since
+            step = int(min(MOUSE_MAX, MOUSE_START + (MOUSE_MAX - MOUSE_START) * held))
+            dx, dy = self.MOVES[self.dir]
+            self.mouse.write(e.EV_REL, e.REL_X, dx * step)
+            self.mouse.write(e.EV_REL, e.REL_Y, dy * step)
+            self.mouse.syn()
+            self.next = now + MOUSE_TICK
+        return max(0.0, self.next - now)
 
 
 # ------------------------------------------------------------- menu socket
@@ -181,6 +251,7 @@ def find_device():
 def main():
     cec_setup()
     log("started")
+    pointer = Pointer()
     dev, grabbed, last_check, last_vlc_check = None, False, 0.0, 0.0
     state, vlc, back_down, back_fired = None, False, None, False
     while True:
@@ -208,14 +279,18 @@ def main():
                 elif vlc and not vlc_now:
                     log("VLC closed")
                 vlc = vlc_now
-                want = vlc or state == "visible"
+                desktop = not vlc and state != "visible"
+                if not desktop:
+                    pointer.stop()
+                want = vlc or state == "visible" or (desktop and pointer.ok)
                 if want and not grabbed:
                     dev.grab()
                     grabbed = True
                 elif grabbed and not want:
                     dev.ungrab()
                     grabbed = False
-            r, _, _ = select.select([dev.fd], [], [], 0.5)
+            wait = pointer.tick() if pointer.ok else 0.5
+            r, _, _ = select.select([dev.fd], [], [], min(wait, 0.5))
             if not r:
                 continue
             for ev in dev.read():
@@ -228,9 +303,17 @@ def main():
                         back_down, back_fired = time.monotonic(), False
                     elif back_down and not back_fired and time.monotonic() - back_down >= LONG_PRESS:
                         back_fired = True
+                        pointer.stop()
                         log("long Back -> open menu")
                         open_menu()
                         last_check = 0
+                    elif ev.value == 0 and back_down and not back_fired and pointer.ok and grabbed:
+                        pointer.esc()                       # a quick tap: Esc
+                    if ev.value == 0:
+                        back_down = None
+                    continue
+                if not vlc and state != "visible" and pointer.ok and grabbed:
+                    pointer.key(name, ev.value)
                     continue
                 if vlc and ev.value == 1:
                     vlc_key(name, state == "playing")

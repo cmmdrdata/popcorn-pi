@@ -15,6 +15,7 @@ It only reads the video folders; it never moves, renames or deletes anything.
 import collections
 import configparser
 import fcntl
+import hashlib
 import fnmatch
 import json
 import os
@@ -37,6 +38,8 @@ CACHE_DIR = os.path.join(HOME, ".cache", "popcorn-pi")
 LIBRARY_CACHE = os.path.join(CACHE_DIR, "library.json")
 # other films of each movie's top-billed actors, written by find_actors.py --filmographies
 FILMOGRAPHIES = os.path.join(HOME, ".cache", "find_actors", "filmographies.json")
+SCORES = os.path.join(HOME, ".cache", "find_actors", "scores.json")     # Rotten Tomatoes, find_scores.py
+RT_COLOR = "#ffffff"
 ACTOR_PHOTOS = os.path.join(HOME, ".cache", "find_actors", "photos")      # <TMDb person id>.jpg
 # credits that aren't real roles (same list as find_actors.py; older stored data may still have them)
 NOT_A_ROLE = re.compile(r"^(self|himself|herself|themselves|narrator)\b|archive (footage|sound|recording)|"
@@ -80,6 +83,9 @@ font_scale = 1.0
 # "Recently added" at the top of the list: how many, and how new (days) a video must be.
 new_count = 15
 new_days = 90
+# People who can pick themselves (top row "Who:" button) and rate movies 1-5 stars,
+# separated by commas. Their 4-5 star movies come first in the list. Empty: no Who button.
+people =
 
 [reopen]
 # Bring the menu back (if it was closed to the desktop) when:
@@ -153,6 +159,7 @@ def load_config():
         "font_scale": get("display", "font_scale", pos_float),
         "new_count": get("display", "new_count", int),
         "new_days": get("display", "new_days", float),
+        "people": get("display", "people", _list),
         "reopen": {k: get("reopen", k, yes) for k in ("vnc", "hdmi", "tv_input")},
         "resume": get("playback", "resume", resume_mode),
         "pause_tv_off": get("playback", "pause_when_tv_off", yes),
@@ -191,7 +198,8 @@ def display_title(stem):
     """'Rear.Window.1954.1080p.BluRay.x265'      -> ('Rear Window', 1954)
        'Fraggle Rock S01 E21 - Gobo's Discovery' -> ("Fraggle Rock S01E21 - Gobo's Discovery", None)
        '20160301_174645'                         -> ('20160301_174645', None)"""
-    s = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", stem)
+    s = re.sub(r"\[\s*((?:19[2-9]|20[0-4])\d)\s*\]", r" \1 ", stem)     # keep "[1999]"
+    s = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", s)
     if not re.search(r"[A-Za-z]", s):            # camera files like 20160301_174645
         return stem, None
     s = re.sub(r"[._]+", " ", s)
@@ -234,13 +242,30 @@ def read_actors_txt(path):
 
 
 def read_tmdb_id(path):
-    """The TMDb movie id on a cast file's first line ('... - TMDb movie/9506'), as a string."""
+    """From a cast file's first line ('# Actors: Rear Window (1954) - TMDb movie/567'):
+    the TMDb movie id as a string, and the year. (None, None) if it's not a movie."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            m = re.search(r"TMDb movie/(\d+)", f.readline())
-            return m.group(1) if m else None
+            m = re.search(r"\((\d{4})?\) - TMDb movie/(\d+)", f.readline())
+            return (m.group(2), int(m.group(1)) if m.group(1) else None) if m else (None, None)
     except OSError:
-        return None
+        return None, None
+
+
+def load_scores():
+    """TMDb id (string) -> Rotten Tomatoes % for the films find_scores.py has looked up."""
+    try:
+        with open(SCORES) as f:
+            films = json.load(f).get("films", {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return {k: v["rt"] for k, v in films.items() if isinstance(v, dict) and v.get("rt") is not None}
+
+
+def rt_stars(pct):
+    """87% -> '★★★★☆' (nearest whole star out of five)."""
+    n = max(0, min(5, int(pct / 20 + 0.5)))
+    return STAR * n + HOLLOW * (5 - n)
 
 
 def load_filmographies():
@@ -250,6 +275,56 @@ def load_filmographies():
     return f
 
 
+STAR, HOLLOW = "★", "☆"
+SHIFT_LABELS = ["⇧ Shift", "⇧ next", "⇪ CAPS"]      # off / next letter only / caps lock
+DATED_LABEL = "Home movies with number names"
+# the lists the button under the keyboard steps through with ← / → (None: everything)
+SHELVES = [None, "dated", "fav", "christmas", "halloween", "auto"]
+FAV_CAST = 6            # "main cast": the first actors listed for a movie
+FAV_RT = 75             # Rotten Tomatoes % that counts as rated highly
+SHELF_NAMES = {None: "All videos", "dated": DATED_LABEL, "fav": "High Rated w/My Fav Actors",
+               "christmas": "Christmas", "halloween": "Halloween", "auto": "Auto-postered"}
+CHRISTMAS = re.compile(r"christmas|xmas|\bsanta\b|grinch|rudolph|reindeer|scrooge|frosty|snowman|"
+                       r"nutcracker|polar express|jingle|\belf\b|nativity|noel|mistletoe|yule", re.I)
+HALLOWEEN = re.compile(r"hallowe+n|pumpkin|hocus pocus|trick or treat|haunted|\bwitch|vampire|zombie|"
+                       r"beetlejuice|addams|casper|ghostbusters|coraline|nightmare before christmas|"
+                       r"frankenweenie|goosebumps|hotel transylvania|corpse bride|sleepy hollow|"
+                       r"dracula|frankenstein|monster house|\bspooky", re.I)
+# camera-style names: 20151217_174655, 20170326_182742_1, IMG_0684, VID_20160301_120000
+NUMBER_NAME = re.compile(r"(?:(?:IMG|VID|MOV|MVI|PXL|DSC|DSCN|DSCF|GOPR|GP|CIMG|InShot|Screenrecorder)[_ -]?)?"
+                         r"\d[\d_ -]*", re.I)
+HOME_DATE = re.compile(r"\((\d{4}-\d{2}-\d{2})\)$")       # "Chloe Cheer (2015-12-17)"
+
+
+def is_home_movie(path):
+    return any(part.strip().lower() == "homemovies" for part in path.split(os.sep))
+
+
+def home_date(path):
+    """The recording date for a home movie: from a 20151217_174655-style name, an earlier
+    rename's '(2015-12-17)', or else the file's date."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    m = HOME_DATE.search(stem)
+    if m:
+        return m.group(1)
+    for m in re.finditer(r"(?<!\d)((?:19|20)\d{2})[_-]?(\d{2})[_-]?(\d{2})(?!\d)", stem):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return "%04d-%02d-%02d" % (y, mo, d)
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(os.stat(path).st_mtime))
+    except OSError:
+        return time.strftime("%Y-%m-%d")
+
+
+def home_name(typed, path):
+    """'chloe cheer' -> 'Chloe Cheer (2015-12-17)'; '' if nothing usable was typed."""
+    t = re.sub(r"[^A-Za-z0-9 '&.,:!?-]+", " ", typed)
+    if any(c.isupper() for c in t):            # capitals typed with Shift: keep them as typed
+        t = " ".join(t.split()).strip(" .")
+    else:
+        t = " ".join(w[:1].upper() + w[1:] for w in t.split()).strip(" .")
+    return f"{t} ({home_date(path)})" if t else ""
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".smi")
 ENGLISH_WORDS = re.compile(r"\b(the|and|you|what|this|that|is|are|don't|i'm|it's|have|with)\b", re.I)
 
@@ -272,6 +347,35 @@ def subtitle_files(video):
         elif low.endswith(".off") and low[:-4].endswith(SUB_EXT):
             off.append(os.path.join(d, f))
     return on, off
+
+
+def media_info(video):
+    """One ffprobe look at a video: (length in seconds or None, subtitle tracks inside it as
+    language codes like 'eng', 'rum', '?', the default track first)."""
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                              "format=duration:stream=codec_type:stream_tags=language:stream_disposition=default",
+                              "-of", "json", video], capture_output=True, text=True, timeout=15).stdout
+        info = json.loads(out or "{}")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None, []
+    try:
+        length = float(info.get("format", {}).get("duration") or 0) or None
+    except ValueError:
+        length = None
+    subs = [x for x in info.get("streams", []) if x.get("codec_type") == "subtitle"]
+    subs.sort(key=lambda x: -x.get("disposition", {}).get("default", 0))
+    return length, [x.get("tags", {}).get("language", "?") for x in subs]
+
+
+def length_text(sec):
+    m = int(round(sec / 60))
+    return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{max(m, 1)} min"
+
+
+LANG_NAMES = {"eng": "English", "en": "English", "rum": "Romanian", "ron": "Romanian", "spa": "Spanish",
+              "fre": "French", "fra": "French", "ger": "German", "deu": "German", "ita": "Italian",
+              "por": "Portuguese", "jpn": "Japanese", "chi": "Chinese", "zho": "Chinese"}
 
 
 def subtitle_language(path):
@@ -494,26 +598,32 @@ def scan(cfg, prev=None):
                     continue
                 at = os.path.join(d, stem + ".actors.txt")
                 has_at = stem + ".actors.txt" in names
-                cast, directors, cast_mtime, tmdb = folder_cast, [], None, None
+                cast, directors, cast_mtime, tmdb, tmdb_year = folder_cast, [], None, None, None
                 if has_at:
                     try:
                         cast_mtime = os.stat(at).st_mtime_ns
                     except OSError:
                         cast_mtime = None
                     old = prev.get(p)
-                    if old and cast_mtime and old.get("cast_mtime") == cast_mtime and "tmdb" in old:
-                        cast, directors, tmdb = old.get("cast", []), old.get("directors", []), old["tmdb"]
+                    if old and cast_mtime and old.get("cast_mtime") == cast_mtime and "tmdb_year" in old:
+                        cast, directors = old.get("cast", []), old.get("directors", [])
+                        tmdb, tmdb_year = old["tmdb"], old["tmdb_year"]
                     else:
-                        cast, directors, tmdb = read_actors_txt(at), read_directors(at), read_tmdb_id(at)
+                        cast, directors = read_actors_txt(at), read_directors(at)
+                        tmdb, tmdb_year = read_tmdb_id(at)
                 title, year = display_title(stem)
                 title = with_part(title, stem)
+                if HOME_DATE.search(stem) and is_home_movie(p):
+                    title, year = stem, None
                 if year is None:            # "A Christmas Story (1983)/A Christmas Story.mp4"
                     ft, fy = display_title(os.path.basename(d))
                     if fy and key(title).startswith(key(ft)):
                         year = fy
+                if year is None and tmdb_year and not is_home_movie(p):
+                    year = tmdb_year            # no year in the file or folder name; TMDb's
                 here.append({"path": p, "title": title, "year": year, "size": st.st_size,
                              "cast": cast, "directors": directors, "cast_mtime": cast_mtime,
-                             "tmdb": tmdb,
+                             "tmdb": tmdb, "tmdb_year": tmdb_year,
                              "root": root,
                              "added": int(st.st_mtime)})
             label = folder_label(d, root) if len(here) > 1 else None
@@ -534,6 +644,31 @@ def load_json(path, default):
             return json.load(f)
     except (OSError, ValueError):
         return default
+
+
+MEDIA_CACHE = os.path.expanduser("~/.cache/popcorn-pi/media.json")
+FRAMES = os.path.expanduser("~/.cache/popcorn-pi/frames")      # pictures for videos with no poster
+FRAME_AT = 5                                                   # seconds into the video
+
+
+def frame_path(video, size):
+    return os.path.join(FRAMES, hashlib.sha1(f"{video}|{size}".encode()).hexdigest() + ".jpg")
+
+
+def grab_frame(video, out, at=FRAME_AT):
+    """A picture from `at` seconds into the video (the first frame if it's shorter)."""
+    os.makedirs(FRAMES, exist_ok=True)
+    tmp = out + ".tmp.jpg"
+    for at in (int(at), 0):
+        try:
+            subprocess.run(["ffmpeg", "-v", "error", "-ss", str(at), "-i", video, "-frames:v", "1",
+                            "-vf", "scale=640:-2", "-y", tmp], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, out)
+            return True
+    return False
 
 
 def save_json(path, data):
@@ -565,6 +700,17 @@ CREATE TABLE IF NOT EXISTS watches (  -- one row each time a movie is played
     finished  INTEGER                -- 1 = watched to the end (credits)
 );
 CREATE INDEX IF NOT EXISTS watches_path ON watches(path);
+CREATE TABLE IF NOT EXISTS ratings (  -- each person's 1-5 stars for a movie
+    user    TEXT NOT NULL,
+    path    TEXT NOT NULL,
+    stars   INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    updated INTEGER,
+    PRIMARY KEY (user, path)
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
 """
 
 
@@ -620,6 +766,25 @@ class Store:
         self.db.execute("UPDATE movies SET resume_pos=?, length=?, pos_updated=? WHERE path=?",
                         (None if pos is None else int(pos), int(length) if length else None,
                          int(time.time()), path))
+
+    def ratings(self, user):
+        return dict(self.db.execute("SELECT path, stars FROM ratings WHERE user=?", (user,)))
+
+    def set_rating(self, user, path, stars):
+        if stars:
+            self.db.execute("INSERT INTO ratings(user, path, stars, updated) VALUES (?, ?, ?, ?) "
+                            "ON CONFLICT(user, path) DO UPDATE SET stars=excluded.stars, "
+                            "updated=excluded.updated", (user, path, int(stars), int(time.time())))
+        else:
+            self.db.execute("DELETE FROM ratings WHERE user=? AND path=?", (user, path))
+
+    def setting(self, k, default=None):
+        r = self.db.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
+        return r[0] if r else default
+
+    def set_setting(self, k, v):
+        self.db.execute("INSERT INTO settings(key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
 
     def end_watch(self, watch_id, pos, length, done):
         self.db.execute("UPDATE watches SET ended=?, end_pos=?, length=?, finished=? WHERE id=?",
@@ -700,11 +865,24 @@ class PopcornPi:
         self.cfg = load_config()
         self.items = load_json(LIBRARY_CACHE, [])
         self.filmo = load_filmographies()
+        self.rt = load_scores()
+        GLib.timeout_add_seconds(900, self.reload_scores)       # new scores arrive all day
         self.db = Store()
         self.history = self.db.history()
         self.positions = self.db.positions()
         self.watched = self.db.info()
         self.watch_id = None
+        self.user = self.db.setting("user")                  # None = Everyone
+        if self.user not in self.cfg["people"]:
+            self.user = None
+        self.ratings = self.db.ratings(self.user) if self.user else {}
+        self.rate_idx = None                                  # movie the rating prompt is about
+        self.renaming = None                                  # path of the home movie being renamed
+        self.media = load_json(MEDIA_CACHE, {})               # path -> [size, length, subtitle tracks]
+        self.media_busy = set()
+        self.shift = 0                                        # 0 off, 1 next letter, 2 caps lock
+        self.qpos, self._qref = None, None                    # cursor in the search text (None: end)
+        self.shelf = None                                     # which list the button picked
         self._bus = None
         self.player_bus = None
         self.playing_path = None
@@ -793,9 +971,26 @@ class PopcornPi:
             pid = pid_of.get(k)
             a["photo"] = os.path.join(ACTOR_PHOTOS, pid + ".jpg") if pid and pid + ".jpg" in have else None
             p = people.get(pid, {})
-            a["other"] = [(t, y, ch) for fid, t, y, ch in p.get("films", [])
+            a["other"] = [(t, y, ch, str(fid)) for fid, t, y, ch in p.get("films", [])
                           if str(fid) not in lib_ids and (sort_key(t), y) not in lib_titles
                           and not NOT_A_ROLE.search(ch or "")]
+
+    def reload_scores(self):
+        def work():
+            rt = load_scores()
+            GLib.idle_add(self.scores_loaded, rt)
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def scores_loaded(self, rt):
+        if rt != self.rt:
+            self.rt = rt
+            if not self.renaming:
+                self.refresh(keep_cursor=True)
+        return False
+
+    def rt_of(self, m):
+        return self.rt.get(str(m.get("tmdb"))) if m.get("tmdb") else None
 
     def rescan(self, *_):
         if self.scanning:
@@ -872,13 +1067,16 @@ class PopcornPi:
         self.qlabel.set_ellipsize(Pango.EllipsizeMode.START)
         top.pack_start(self.qlabel, True, True, 12)
         self.btn_rescan = self.button("Rescan", self.rescan)
-        self.btn_restart = self.button("Restart", lambda *_: self.restart())
+        self.btn_reload = self.button("Restart", lambda *_: self.restart())
         self.btn_exit = self.button("Exit to desktop", lambda *_: self.hide_menu())
+        self.btn_user = self.button(self.user_label(), lambda *_: self.next_user())
+        self.btn_user.set_no_show_all(not self.cfg["people"])    # nobody set up: no Who button
         top.pack_end(self.btn_exit, False, False, 0)
-        top.pack_end(self.btn_restart, False, False, 0)
+        top.pack_end(self.btn_reload, False, False, 0)
         top.pack_end(self.btn_rescan, False, False, 0)
-        self.top_buttons = [self.btn_title, self.btn_actor, self.btn_rescan, self.btn_restart,
-                            self.btn_exit]
+        top.pack_end(self.btn_user, False, False, 0)
+        self.top_buttons = [self.btn_title, self.btn_actor] + ([self.btn_user] if self.cfg["people"] else []) \
+            + [self.btn_rescan, self.btn_reload, self.btn_exit]
 
         body = Gtk.Box(spacing=18)
         overlay = Gtk.Overlay()
@@ -907,6 +1105,30 @@ class PopcornPi:
         overlay.add_overlay(self.ask_box)
         self.ask_buttons = [self.btn_resume, self.btn_restart]
 
+        self.rate_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18,
+                                halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.rate_box.get_style_context().add_class("ask")
+        self.rate_label = Gtk.Label(justify=Gtk.Justification.CENTER, wrap=True, max_width_chars=40)
+        self.rate_label.get_style_context().add_class("dtitle")
+        self.rate_box.pack_start(self.rate_label, False, False, 0)
+        rbtns = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        self.rate_buttons = []
+        for n in range(1, 6):
+            b = self.button(STAR * n, lambda _b, n=n: self.answer_rating(n), "key")
+            rbtns.pack_start(b, False, False, 0)
+            self.rate_buttons.append(b)
+        b = self.button("Skip", lambda *_: self.answer_rating(None), "key")
+        rbtns.pack_start(b, False, False, 0)
+        self.rate_buttons.append(b)
+        self.rate_box.pack_start(rbtns, False, False, 0)
+        hint3 = Gtk.Label(label="←/→ choose · OK: save · Back: skip")
+        hint3.get_style_context().add_class("dim")
+        self.rate_box.pack_start(hint3, False, False, 0)
+        self.rate_box.show_all()
+        self.rate_box.set_no_show_all(True)
+        self.rate_box.hide()
+        overlay.add_overlay(self.rate_box)
+
         # on-screen keyboard
         grid = Gtk.Grid(row_spacing=8, column_spacing=8, valign=Gtk.Align.START)
         self.kb_cells = []
@@ -914,7 +1136,7 @@ class PopcornPi:
         for r, row in enumerate(KEY_ROWS):
             cells = []
             for c, ch in enumerate(row):
-                b = self.button(ch, lambda _b, ch=ch: self.type_char(ch), "key")
+                b = self.button(ch, lambda _b, ch=ch: self.type_char(ch.lower()), "key")
                 grid.attach(b, c, r, 1, 1)
                 cells.append(b)
             self.kb_cells.append(cells)
@@ -927,11 +1149,24 @@ class PopcornPi:
             grid.attach(b, len(last), len(KEY_ROWS), w, 1)
             last += [b] * w
         self.kb_cells.append(last)
+        edit = []
+        self.btn_shift = self.button(SHIFT_LABELS[0], lambda *_: self.press_shift(), "key")
+        for b, w in ((self.btn_shift, 2),
+                     (self.button("◀", lambda *_: self.move_cursor(-1), "key"), 2),
+                     (self.button("▶", lambda *_: self.move_cursor(1), "key"), 2)):
+            grid.attach(b, len(edit), len(KEY_ROWS) + 1, w, 1)
+            edit += [b] * w
+        self.kb_cells.append(edit)
+        self.btn_dated = self.button(self.shelf_label(), lambda *_: self.shelf_ok(), "key")
+        self.btn_dated.set_margin_top(10)
+        grid.attach(self.btn_dated, 0, len(KEY_ROWS) + 2, COLS, 1)
+        self.kb_cells.append([self.btn_dated] * COLS)
         for r, cells in enumerate(self.kb_cells):
             for c, b in enumerate(cells):
                 self.kb_pos.setdefault(b, (r, c))
         hint = Gtk.Label(label="OK: type or play\nBack: delete / go back\n→ from keys: the list\n"
-                               "^ first: names that start with it",
+                               "^ first: names that start with it\n"
+                               "⇧ once: a capital · twice: CAPS · 3×: off",
                          xalign=0, margin_top=14)
         hint.get_style_context().add_class("dim")
         kbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -953,6 +1188,7 @@ class PopcornPi:
         self.tree.connect("row-activated", lambda *_: self.activate_row())
         sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
         sw.add(self.tree)
+        self.list_sw = sw
         body.pack_start(sw, True, True, 0)
 
         # details panel
@@ -1024,6 +1260,12 @@ class PopcornPi:
             notes.append("watched " + when(self.watched[m["path"]][0]))
         if tag == "new" and m.get("added"):
             notes.append("added " + day(m["added"]))
+        n = self.stars(m) if self.user else 0
+        rt = None if n else self.rt_of(m)
+        if n:
+            notes.insert(0, f"<span foreground='#f5c518'>{STAR * n}</span>")
+        elif rt is not None:
+            notes.insert(0, f"<span foreground='{RT_COLOR}'>{rt_stars(rt)}</span>")
         prefix = {"recent": "▶ ", "new": "<span foreground='#f5c518'><b>NEW</b></span>  "}.get(tag, "")
         return f"{prefix}<b>{t}</b>" + (f"   <span foreground='#a0a0aa'>{'  ·  '.join(notes)}</span>"
                                          if notes else "")
@@ -1032,9 +1274,20 @@ class PopcornPi:
         old = self.current_row() if keep_cursor else None
         rows = []
         anchored = self.query.startswith("^")      # ^ = must start with what follows
-        if self.mode == "title":
+        if self.renaming:
+            new = home_name(self.query, self.renaming)
+            rows = ([("save", self.renaming, new)] if new else []) + [("cancel", self.renaming, None)]
+            self.qlabel.set_text(self.qshow("Rename to: "))
+            self.status.set_text("Type the new name · → then OK on Save")
+        elif self.mode == "title":
             toks = key(self.query.lstrip("^")).split()
-            if not toks:
+            if self.shelf:
+                pats = [(" " + t) if len(t) <= 2 else t for t in toks]
+                start = " ".join(toks)
+                rows = [("movie", i, None) for i in self.shelf_items()
+                        if (key(self.items[i]["title"]).startswith(start) if anchored
+                            else all(t in self.items[i]["_key"] for t in pats))]
+            elif not toks:
                 pos = {m["path"]: i for i, m in enumerate(self.items)}
                 for i, m in enumerate(self.items):
                     for c in m.get("copies") or []:
@@ -1050,10 +1303,16 @@ class PopcornPi:
                         continue
                     per_dir[dk] = per_dir.get(dk, 0) + 1
                     new.append(i)
-                shown = set(new)
+                fav = []
+                if self.user:
+                    fav = [i for i in range(len(self.items)) if self.stars(self.items[i]) >= 4]
+                    fav.sort(key=lambda i: (-self.stars(self.items[i]), sort_key(self.items[i]["title"])))
+                    new = [i for i in new if i not in set(fav)]
+                shown = set(new) | set(fav)
                 recent = list(dict.fromkeys(pos[p] for p in self.history
                                             if p in pos and pos[p] not in shown))[:10]
                 shown |= set(recent)
+                rows += [("movie", i, "fav") for i in fav]
                 rows += [("movie", i, "new") for i in new]
                 rows += [("movie", i, "recent") for i in recent]
                 rows += [("movie", i, None) for i in range(len(self.items)) if i not in shown]
@@ -1066,9 +1325,15 @@ class PopcornPi:
                 pats = [(" " + t) if len(t) <= 2 else t for t in toks]
                 rows = [("movie", i, None) for i, m in enumerate(self.items)
                         if all(t in m["_key"] for t in pats)]
-            n = sum(1 for r in rows if r[2] not in ("recent", "new"))
-            self.qlabel.set_text(f"Search titles: {self.query}▏")
-            self.status.set_text(f"{n} of {len(self.items)} videos"
+            n = sum(1 for r in rows if r[2] not in ("recent", "new", "fav"))
+            self.qlabel.set_text(self.qshow(f"{SHELF_NAMES[self.shelf]}: " if self.shelf
+                                            else "Search titles: "))
+            self.status.set_text((f"{n} home movies still have number names · → then Rename…"
+                                  if self.shelf == "dated" else
+                                  (f"No movies yet · rate movies 3–5 stars{' as ' + self.user if self.user else ''} "
+                                   "to fill this list") if self.shelf == "fav" and n == 0 else
+                                  f"{n} videos · ← → on the list button: other lists" if self.shelf
+                                  else f"{n} of {len(self.items)} videos")
                                  + ("  (scanning…)" if self.scanning else ""))
         elif self.sel_actor:
             a = self.actors[self.sel_actor]
@@ -1105,27 +1370,34 @@ class PopcornPi:
                 self.status.set_text(f"{len(ks)} actors and directors match")
             else:
                 self.status.set_text(f"Type part of a name · {len(self.actors)} actors and directors")
-            self.qlabel.set_text(f"Search actors: {self.query}▏")
+            self.qlabel.set_text(self.qshow("Search actors: "))
         self.rows = rows
         self.tree.set_model(None)
         self.store.clear()
         for kind, ref, extra in rows:
             if kind == "movie":
                 m = self.items[ref]
-                tag = extra if extra in ("recent", "new") else None
+                tag = extra if extra in ("recent", "new", "fav") else None
                 self.store.append([self.movie_markup(m, None if tag else extra, tag)])
             elif kind == "shuffle":
                 n = len(self.unique_movies(ref))
                 self.store.append([f"<span foreground='#f5c518'><b>Shuffle play</b></span>   "
                                    f"<span foreground='#a0a0aa'>all {n} videos in random order</span>"])
+            elif kind == "save":
+                self.store.append([f"<span foreground='#f5c518'><b>✔ Save</b></span>   "
+                                   f"{self.esc(extra)}"])
+            elif kind == "cancel":
+                self.store.append(["<b>✖ Cancel</b>   <span foreground='#a0a0aa'>keep the old name</span>"])
             elif kind == "header":
                 n = len(self.actors[ref]["other"])
                 self.store.append([f"<span foreground='#a0a0aa'><b>Other films</b>   "
                                    f"{n} not in your library</span>"])
             elif kind == "film":
-                t, y, ch = self.actors[ref]["other"][extra]
+                t, y, ch, fid = self.actors[ref]["other"][extra]
+                rt = self.rt.get(fid)
                 self.store.append([f"<span foreground='#8a8a94'>{self.esc(t)}"
                                    + (f" ({y})" if y else "") + "</span>"
+                                   + (f"   <span foreground='{RT_COLOR}'>{rt_stars(rt)}</span>" if rt is not None else "")
                                    + (f"   <span foreground='#6a6a74'>as {self.esc(ch)}</span>" if ch else "")])
             else:
                 a = self.actors[ref]
@@ -1164,7 +1436,7 @@ class PopcornPi:
             self.d_info.set_text("")
             return
         kind, ref, _ = row
-        self.show_image(self.items[ref].get("image") if kind == "movie"
+        self.show_image((self.items[ref].get("image") or self.frame_for(self.items[ref])) if kind == "movie"
                         else (self.actors.get(ref) or {}).get("photo"))
         if kind == "movie":
             m = self.items[ref]
@@ -1179,23 +1451,57 @@ class PopcornPi:
             sp = self.positions.get(m["path"])
             if sp:
                 last += f"\nStopped at {hms(sp['pos'])} of {hms(sp['length'])}"
+            info = self.media.get(m["path"])
+            if info and info[0] != m["size"]:
+                info = None                               # file changed since it was looked at
+            if info is None:
+                self.probe_media(m)
+            length = (info[1] if info else None) or (sp["length"] if sp and sp.get("length") else None)
+            if length:
+                size += f"  ·  {length_text(length)}"
             dirs = m.get("directors") or []
             copies = m.get("copies") or []
             more = ""
             if copies:
                 sz = ", ".join(f"{c['size'] / 1024 ** 3:.1f} GB" for c in copies[:4])
                 more = f"\n{len(copies) + 1} copies · plays this one · others: {sz}"
+            rt = self.rt_of(m)
             self.d_info.set_text((f"Directed by {', '.join(dirs)}\n" if dirs else "")
+                                 + (f"Rotten Tomatoes {rt}%  {rt_stars(rt)}\n" if rt is not None else "")
                                  + f"{'' if rel == '.' else rel + chr(10)}{size}{more}{last}"
                                  + ("" if m["cast"] else "\nNo cast list"))
+            if self.user:
+                n = self.stars(m)
+                b = self.button(f"{self.user}'s rating: " + (STAR * n + HOLLOW * (5 - n) if n else "none")
+                                + "  ·  OK changes it", lambda _b, mm=m: self.cycle_rating(mm), "cast")
+                b.get_child().set_xalign(0)
+                self.cast_box.pack_start(b, False, False, 0)
+                self.cast_buttons.append(b)
+            if is_home_movie(m["path"]):
+                b = self.button("Rename…  ·  give this home movie a name",
+                                lambda _b, mm=m: self.start_rename(mm), "cast")
+                b.get_child().set_xalign(0)
+                self.cast_box.pack_start(b, False, False, 0)
+                self.cast_buttons.append(b)
+            if not m.get("image") and sp and sp.get("pos"):
+                b = self.button(f"Picture: use the scene at {hms(sp['pos'])} (where you stopped)",
+                                lambda _b, mm=m, at=sp["pos"]: self.picture_from(mm, at), "cast")
+                b.get_child().set_xalign(0)
+                self.cast_box.pack_start(b, False, False, 0)
+                self.cast_buttons.append(b)
             on, off = subtitle_files(m["path"])
-            if on or off:
+            inner = info[2] if info else []
+            if on or off or inner:                # off unless turned on for this movie
                 if on:
                     lang = self.sub_lang.setdefault(on[0], subtitle_language(on[0]))
-                    text = "Subtitles: on" + (f" ({lang})" if lang else "") + "  ·  OK turns them off"
+                elif inner:
+                    lang = LANG_NAMES.get(inner[0], inner[0] if inner[0] != "?" else "")
                 else:
-                    text = "Subtitles: off  ·  OK turns them on"
-                b = self.button(text, lambda _b, mm=m: self.toggle_subtitles(mm), "cast")
+                    lang = self.sub_lang.setdefault(off[0], subtitle_language(off[0]))
+                text = (("Subtitles: on" + (f" ({lang})" if lang else "") + "  ·  OK turns them off")
+                        if self.subs_on(m) else
+                        "Subtitles: off" + (f" ({lang} available)" if lang else "") + "  ·  OK turns them on")
+                b = self.button(text, lambda _b, mm=m: self.toggle_subs(mm), "cast")
                 b.get_child().set_xalign(0)
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
@@ -1208,6 +1514,13 @@ class PopcornPi:
                 self.cast_box.pack_start(b, False, False, 0)
                 self.cast_buttons.append(b)
             self.cast_box.show_all()
+        elif kind in ("save", "cancel"):
+            old = os.path.basename(ref)
+            self.d_title.set_text("Rename home movie")
+            self.d_info.set_text(f"Now: {old}\n\n"
+                                 + (f"New: {row[2]}{os.path.splitext(old)[1]}\n\nThe picture, subtitles "
+                                    "and watch history move with it." if kind == "save"
+                                    else "OK: keep the old name"))
         elif kind in ("header", "film"):
             a = self.actors[ref]
             if kind == "header":
@@ -1215,9 +1528,11 @@ class PopcornPi:
                 self.d_info.set_text(f"Films with {a['name']} that aren't in your library "
                                      "(from TMDb). They can't be played here.")
             else:
-                t, y, ch = a["other"][row[2]]
+                t, y, ch, fid = a["other"][row[2]]
+                rt = self.rt.get(fid)
                 self.d_title.set_text(t + (f" ({y})" if y else ""))
                 self.d_info.set_text((f"{a['name']} as {ch}\n\n" if ch else f"With {a['name']}\n\n")
+                                     + (f"Rotten Tomatoes {rt}%  {rt_stars(rt)}\n" if rt is not None else "")
                                      + "Not in your library")
         elif kind == "shuffle":
             a = self.actors[ref]
@@ -1234,6 +1549,164 @@ class PopcornPi:
             titles = [self.items[i]["title"] for i, _ in a["movies"][:8]]
             self.d_info.set_text(f"{len(a['movies'])} videos\n\n" + "\n".join(titles)
                                  + ("\n…" if len(a["movies"]) > 8 else "") + "\n\nOK: show them")
+
+    # ---------------------------------------------------------- people and ratings
+    def user_label(self):
+        return f"Who: {self.user or 'Everyone'}"
+
+    def next_user(self):
+        people = [None] + self.cfg["people"]
+        i = people.index(self.user) if self.user in people else 0
+        self.user = people[(i + 1) % len(people)]
+        self.db.set_setting("user", self.user or "")
+        self.ratings = self.db.ratings(self.user) if self.user else {}
+        self.btn_user.set_label(self.user_label())
+        log("who:", self.user or "Everyone")
+        self.refresh()
+        self.btn_user.grab_focus()
+
+    def stars(self, m):
+        """The picked person's stars for a movie (any of its copies), 0 if none."""
+        for p in [m["path"]] + [c["path"] for c in m.get("copies") or []]:
+            if p in self.ratings:
+                return self.ratings[p]
+        return 0
+
+    def rate(self, m, n):
+        for p in [m["path"]] + [c["path"] for c in m.get("copies") or []]:
+            if p != m["path"] and p in self.ratings:      # one rating per movie, on the listed copy
+                self.db.set_rating(self.user, p, None)
+                del self.ratings[p]
+        self.db.set_rating(self.user, m["path"], n)
+        if n:
+            self.ratings[m["path"]] = n
+        else:
+            self.ratings.pop(m["path"], None)
+        log("rating:", self.user, n or "none", m["path"])
+
+    def cycle_rating(self, m):
+        """OK on the rating button: none -> 1 -> ... -> 5 -> none. The list's order
+        catches up the next time it's redrawn, so the cursor stays put meanwhile."""
+        n = self.stars(m)
+        self.rate(m, 0 if n >= 5 else n + 1)
+        i = self.cursor_index()
+        if i is not None and i < len(self.rows) and self.rows[i][0] == "movie":
+            kind, ref, extra = self.rows[i]
+            tag = extra if extra in ("recent", "new", "fav") else None
+            self.store[i][0] = self.movie_markup(self.items[ref], None if tag else extra, tag)
+        self.update_details()
+        if self.cast_buttons:
+            self.cast_buttons[0].grab_focus()
+
+    def ask_rating(self, idx):
+        m = self.items[idx]
+        self.rate_idx = idx
+        t = m["title"] + (f" ({m['year']})" if m["year"] else "")
+        self.rate_label.set_text(f"{self.user}, how many stars for\n{t}?")
+        self.rate_box.show()
+        n = self.stars(m)
+        self.rate_buttons[(n or 3) - 1].grab_focus()
+
+    def answer_rating(self, n):
+        idx, self.rate_idx = self.rate_idx, None
+        self.rate_box.hide()
+        self.tree.grab_focus()
+        if idx is not None and n:
+            self.rate(self.items[idx], n)
+            self.refresh(keep_cursor=True)
+
+    # ---------------------------------------------------------- renaming home movies
+    def start_rename(self, m):
+        self.renaming = m["path"]
+        self.rename_saved = (self.mode, self.query, self.sel_actor)
+        self.mode, self.query, self.sel_actor = "title", "", None
+        self.refresh()
+        self.focus_kb()
+
+    def end_rename(self, new_path=None):
+        mode, query, sel = getattr(self, "rename_saved", ("title", "", None))
+        self.renaming = None
+        self.mode, self.query, self.sel_actor = mode, query, sel
+        self.refresh()
+        if new_path:                     # put the cursor on the renamed movie
+            for j, r in enumerate(self.rows):
+                if r[0] == "movie" and self.items[r[1]]["path"] == new_path:
+                    self.tree.set_cursor(Gtk.TreePath(j), None, False)
+                    self.tree.scroll_to_cell(Gtk.TreePath(j), None, True, 0.3, 0)
+                    break
+        self.tree.grab_focus()
+
+    def finish_rename(self, old, new_stem):
+        """Rename a home movie and the files that share its name (picture, subtitles...),
+        and move its history and ratings to the new name. Nothing is overwritten."""
+        if self.player is not None or not os.path.isfile(old):
+            self.status.set_text("Can't rename that file now.")
+            return
+        d, base = os.path.split(old)
+        stem, ext = os.path.splitext(base)
+        try:
+            names = os.listdir(d)
+        except OSError as e:
+            self.status.set_text(f"Can't read the folder: {e.strerror}")
+            return
+        vids = {f for f in names if os.path.splitext(f)[0] == stem
+                and os.path.splitext(f)[1].lower() in self.cfg["extensions"]}
+        shared = len(vids) > 1                # e.g. 'chloe cheer.mov' and '.mp4': keep sidecars put
+        others = [] if shared else [f for f in sorted(names)
+                                    if f != base and f.startswith(stem + ".") and f not in vids]
+        m_date = HOME_DATE.search(new_stem)
+        name, date = (new_stem[:m_date.start()].strip(), m_date.group(0)) if m_date else (new_stem, "")
+
+        def plan(n):                          # n > 1: 'Chloe Cheer 2 (2015-12-17)'
+            st = f"{name} {n} {date}".strip() if n > 1 else new_stem
+            return [(base, st + ext)] + [(f, st + f[len(stem):]) for f in others]
+
+        n = 1
+        moves = plan(n)
+        while any(os.path.lexists(os.path.join(d, b)) for _, b in moves) and n < 100:
+            n += 1
+            moves = plan(n)
+        if n >= 100:
+            self.status.set_text("That name is already taken.")
+            return
+        done = []
+        try:
+            for a, b in moves:
+                os.rename(os.path.join(d, a), os.path.join(d, b))
+                done.append((a, b))
+        except OSError as e:
+            for a, b in reversed(done):       # put back what was already renamed
+                try:
+                    os.rename(os.path.join(d, b), os.path.join(d, a))
+                except OSError:
+                    pass
+            self.status.set_text(f"Rename failed: {e.strerror or e}")
+            log("rename failed:", old, e)
+            return
+        new = os.path.join(d, moves[0][1])
+        for (t,) in self.db.db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+            cols = [c[1] for c in self.db.db.execute(f"PRAGMA table_info({t})")]
+            if "path" in cols:
+                self.db.db.execute(f"UPDATE OR IGNORE {t} SET path=? WHERE path=?", (new, old))
+        self.positions, self.history, self.watched = self.db.positions(), self.db.history(), self.db.info()
+        if self.user:
+            self.ratings = self.db.ratings(self.user)
+        for m in self.items:
+            if m["path"] == old:
+                m["path"], m["title"], m["year"] = new, os.path.splitext(moves[0][1])[0], None
+                if m.get("image", "") and os.path.dirname(m["image"]) == d:
+                    nb = dict(moves).get(os.path.basename(m["image"]))
+                    if nb:
+                        m["image"] = os.path.join(d, nb)
+        log("renamed home movie:", old, "->", new, f"({len(done)} files)")
+        self.status.set_text(f"Renamed to {os.path.splitext(moves[0][1])[0]}")
+        for m in self.items:                  # update just this entry: a full rescan stalls the menu
+            if m["path"] == new:
+                m["_key"] = " " + key(m["title"] + " " + str(m["year"] or "") + " "
+                                      + (m.get("folder") or "")) + " "
+        snapshot = [{k: v for k, v in m.items() if not k.startswith("_")} for m in self.items]
+        threading.Thread(target=save_json, args=(LIBRARY_CACHE, snapshot), daemon=True).start()
+        self.end_rename(new)
 
     def restart(self):
         """Close the menu and start it again (picks up a new version, clears a stuck menu).
@@ -1271,6 +1744,128 @@ class PopcornPi:
         log("subtitles", "off" if on else "on", f"({done} file{'s' if done != 1 else ''}):", m["path"])
         self.status.set_text(f"Subtitles {'off' if on else 'on'} for {m['title']}"
                              if done else "Couldn't change the subtitle files")
+        self.update_details()
+        if self.cast_buttons:
+            self.cast_buttons[0].grab_focus()
+
+    def frame_for(self, m):
+        """The cached frame picture for a video with no poster. If there isn't one yet it's
+        made in the background (about a second), one at a time, always for the video
+        highlighted most recently, and shown if that video is still selected."""
+        out = frame_path(m["path"], m["size"])
+        if os.path.exists(out):
+            return out
+        failed = self.__dict__.setdefault("frames_failed", set())
+        if out in failed:
+            return None
+        self.frame_want = (m["path"], out)
+        if getattr(self, "frame_worker", False):
+            return None
+        self.frame_worker = True
+
+        def work():
+            while True:
+                want = self.frame_want
+                if want is None:
+                    break
+                self.frame_want = None
+                path, dst = want
+                ok = os.path.exists(dst) or grab_frame(path, dst)
+                GLib.idle_add(self.frame_done, path, dst, ok)
+            self.frame_worker = False
+        threading.Thread(target=work, daemon=True).start()
+        return None
+
+    def picture_from(self, m, at):
+        """Replace a video's made-up picture with the scene where it was stopped."""
+        out, path = frame_path(m["path"], m["size"]), m["path"]
+        self.status.set_text(f"Taking the picture at {hms(at)}…")
+
+        def work():
+            ok = grab_frame(path, out, at)
+
+            def done():
+                self.img_cache.pop(out, None)          # show the new picture, not the old one
+                self.__dict__.setdefault("frames_failed", set()).discard(out)
+                self.status.set_text(f"New picture for {m['title']}" if ok else "Couldn't take the picture")
+                row = self.current_row()
+                if ok and row and row[0] == "movie" and self.items[row[1]]["path"] == path:
+                    self.img_want = None
+                    self.show_image(out)
+                log("picture from", hms(at), "for", path, "ok" if ok else "failed")
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def frame_done(self, path, out, ok):
+        if not ok:
+            self.frames_failed.add(out)
+            return False
+        row = self.current_row()
+        if row and row[0] == "movie" and self.items[row[1]]["path"] == path \
+                and not self.items[row[1]].get("image"):
+            self.show_image(out)
+        return False
+
+    def probe_media(self, m):
+        """Read a video's length and inner subtitle tracks in the background (ffprobe takes
+        ~0.3 s), remember them, and redraw the details if that movie is still selected."""
+        path, size = m["path"], m["size"]
+        if path in self.media_busy:
+            return
+        self.media_busy.add(path)
+
+        def work():
+            length, tracks = media_info(path)
+
+            def done():
+                self.media_busy.discard(path)
+                self.media[path] = [size, length, tracks]
+                if len(self.media_busy) == 0:
+                    snap = dict(self.media)
+                    threading.Thread(target=save_json, args=(MEDIA_CACHE, snap), daemon=True).start()
+                row = self.current_row()
+                if row and row[0] == "movie" and self.items[row[1]]["path"] == path:
+                    self.update_details()
+                return False
+            GLib.idle_add(done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def subs_on(self, m):
+        return self.db.setting("subs:" + m["path"]) == "1"
+
+    def toggle_subs(self, m):
+        """Subtitles are off for every movie (VLC starts with --no-spu) unless turned on
+        here for this one. Turning them on also renames switched-off .srt.off files back."""
+        k = "subs:" + m["path"]
+        if self.subs_on(m):
+            self.db.set_setting(k, None)
+            state = "off"
+        else:
+            self.db.set_setting(k, "1")
+            on, off = subtitle_files(m["path"])
+            if off and not on:
+                for src in off:
+                    if not os.path.exists(src[:-4]):
+                        try:
+                            os.rename(src, src[:-4])
+                        except OSError as e:
+                            log("subtitles: can't rename", src, e)
+            state = "on"
+        log("subtitles", state, m["path"])
+        self.status.set_text(f"Subtitles {state} for {m['title']}")
+        self.update_details()
+        if self.cast_buttons:
+            self.cast_buttons[0].grab_focus()
+
+    def toggle_inner_subs(self, m):
+        """Subtitles stored inside the video can't be renamed away: remember the choice and
+        start VLC without subtitles (--no-spu) for this video."""
+        k = "nosubs:" + m["path"]
+        hidden = self.db.setting(k) == "1"
+        self.db.set_setting(k, None if hidden else "1")
+        log("inner subtitles", "on" if hidden else "off", m["path"])
+        self.status.set_text(f"Subtitles {'on' if hidden else 'off'} for {m['title']}")
         self.update_details()
         if self.cast_buttons:
             self.cast_buttons[0].grab_focus()
@@ -1314,26 +1909,131 @@ class PopcornPi:
 
     # ------------------------------------------------------------- actions
     def set_mode(self, mode):
+        self.renaming = None
+        if self.shelf:
+            self.set_shelf(None)
         self.mode, self.sel_actor, self.query = mode, None, ""
         self.refresh()
 
     def type_char(self, ch):
         if self.sel_actor:
             self.sel_actor, self.query = None, self.saved_query
-        if ch == " " and (not self.query or self.query.endswith(" ")):
+        pos = self.qcur()
+        if ch == " " and (pos == 0 or self.query[pos - 1] == " "):
+            return
+        if ch == "^" and self.renaming:
             return
         if ch == "^":                   # "starts with": always goes at the front
             if not self.query.startswith("^"):
-                self.query = "^" + self.query
+                self.set_q("^" + self.query, pos + 1)
                 self.refresh()
             return
-        self.query += ch.lower() if ch.isalpha() else ch
+        if ch.isalpha():
+            ch = ch.upper() if (self.shift or ch.isupper()) else ch.lower()
+            if self.shift == 1:         # Shift once: just this letter
+                self.set_shift(0)
+        self.set_q(self.query[:pos] + ch + self.query[pos:], pos + 1)
         self.refresh()
 
     def delete_char(self):
-        if self.query:
-            self.query = self.query[:-1]
+        pos = self.qcur()
+        if pos > 0:
+            self.set_q(self.query[:pos - 1] + self.query[pos:], pos - 1)
             self.refresh()
+
+    # the search text's cursor: only valid while the text is what was being edited
+    def qcur(self):
+        if self.qpos is not None and self._qref == self.query and self.qpos <= len(self.query):
+            return self.qpos
+        return len(self.query)
+
+    def set_q(self, q, pos):
+        self.query, self.qpos, self._qref = q, pos, q
+
+    def qshow(self, prefix):
+        pos = self.qcur()
+        return f"{prefix}{self.query[:pos]}▏{self.query[pos:]}"
+
+    def move_cursor(self, step):
+        pos = max(0, min(len(self.query), self.qcur() + step))
+        self.set_q(self.query, pos)
+        self.refresh(keep_cursor=True)
+
+    def press_shift(self):
+        self.set_shift((self.shift + 1) % 3)
+
+    def set_shift(self, n):
+        self.shift = n
+        self.btn_shift.set_label(SHIFT_LABELS[n])
+        ctx = self.btn_shift.get_style_context()
+        (ctx.add_class if n else ctx.remove_class)("mode-on")
+
+    def shelf_label(self):
+        return f"◀   {SHELF_NAMES[self.shelf]}   ▶"
+
+    def set_shelf(self, shelf):
+        self.shelf = shelf
+        if shelf:
+            self.mode, self.sel_actor = "title", None
+        self.btn_dated.set_label(self.shelf_label())
+        ctx = self.btn_dated.get_style_context()
+        (ctx.add_class if shelf else ctx.remove_class)("mode-on")
+        self.refresh()
+
+    def step_shelf(self, step):
+        i = SHELVES.index(self.shelf)
+        self.set_shelf(SHELVES[(i + step) % len(SHELVES)])
+
+    def shelf_ok(self):
+        """OK on the list button: the first press shows home movies; afterwards it moves
+        into the list."""
+        if self.shelf is None:
+            self.set_shelf("dated")
+        elif self.rows:
+            self.last_kb = self.btn_dated
+            self.tree.set_cursor(Gtk.TreePath(0), None, False)
+            self.tree.grab_focus()
+
+    def shelf_items(self):
+        """Indexes of the videos on the picked list, in the order to show them."""
+        items, sh = self.items, self.shelf
+
+        def name(m):
+            return os.path.splitext(os.path.basename(m["path"]))[0]
+        if sh == "dated":
+            out = [i for i, m in enumerate(items)
+                   if is_home_movie(m["path"]) and NUMBER_NAME.fullmatch(name(m))]
+            return sorted(out, key=lambda i: name(items[i]))
+        if sh == "auto":
+            out = [i for i, m in enumerate(items) if not m.get("image")]
+            return sorted(out, key=lambda i: sort_key(items[i]["title"]))
+        if sh in ("christmas", "halloween"):
+            folder = "christmas" if sh == "christmas" else "halloween movies"
+            rx = CHRISTMAS if sh == "christmas" else HALLOWEEN
+            out = [i for i, m in enumerate(items)
+                   if any(part.strip().lower() == folder for part in m["path"].split(os.sep))
+                   or rx.search(m["title"] + " " + (m.get("folder") or ""))]
+            return sorted(out, key=lambda i: sort_key(items[i]["title"]))
+        if sh == "fav":
+            # favourite actors: the main cast of movies rated 3-5 stars (by the person
+            # picked under Who, or by anyone); then their movies Rotten Tomatoes rates highly
+            if self.user:
+                liked = {p for p, n in self.ratings.items() if n >= 3}
+            else:
+                liked = {p for (p,) in self.db.db.execute("SELECT path FROM ratings WHERE stars >= 3")}
+            favs = set()
+            for m in items:
+                if m["path"] in liked or any(c["path"] in liked for c in m.get("copies") or []):
+                    favs |= {key(n) for n, _c in (m.get("cast") or [])[:FAV_CAST]}
+            out = []
+            for i, m in enumerate(items):
+                rt = self.rt_of(m)
+                if rt is None or rt < FAV_RT:
+                    continue
+                if favs & {key(n) for n, _c in (m.get("cast") or [])[:FAV_CAST]}:
+                    out.append((-rt, sort_key(m["title"]), i))
+            return [i for *_x, i in sorted(out)]
+        return list(range(len(items)))
 
     def clear_query(self):
         self.query, self.sel_actor = "", None
@@ -1355,6 +2055,12 @@ class PopcornPi:
         kind, ref, _ = row
         if kind in ("header", "film"):
             return                          # not in the library: nothing to play
+        if kind == "save":
+            self.finish_rename(ref, row[2])
+            return
+        if kind == "cancel":
+            self.end_rename()
+            return
         if kind == "actor":
             self.show_actor(ref)
         elif kind == "shuffle":
@@ -1403,6 +2109,8 @@ class PopcornPi:
                 return
             start = sp["pos"] if self.cfg["resume"] == "always" else 0
         cmd = list(self.cfg["command"])
+        if os.path.basename(cmd[0]).startswith(("vlc", "cvlc")) and not self.subs_on(m):
+            cmd.append("--no-spu")                  # subtitles off unless turned on for this movie
         if start and os.path.basename(cmd[0]).startswith(("vlc", "cvlc")):
             cmd.append(f"--start-time={max(0, int(start) - 5)}")    # back up 5 s for context
         try:
@@ -1439,6 +2147,7 @@ class PopcornPi:
         if self.player is None:
             return False
         done = bool(self.cur_pos) and finished(*self.cur_pos)
+        ended_path = self.playing_path
         self.save_position(final=True)
         self.player = self.player_bus = self.playing_path = self.cur_pos = None
         if self.queue:
@@ -1449,6 +2158,11 @@ class PopcornPi:
         self.show_menu()
         self.refresh(keep_cursor=True)
         self.tree.grab_focus()
+        if done and self.user:
+            idx = next((i for i, m in enumerate(self.items) if m["path"] == ended_path
+                        or any(c["path"] == ended_path for c in m.get("copies") or [])), None)
+            if idx is not None:
+                self.ask_rating(idx)
         return False
 
     # resume support: VLC's position over MPRIS (session D-Bus)
@@ -1563,6 +2277,9 @@ class PopcornPi:
         self.tree.grab_focus()
 
     def back(self, region):
+        if self.renaming and not self.query and region in ("kb", "list"):
+            self.end_rename()
+            return
         if self.sel_actor:
             self.sel_actor, self.query = None, self.saved_query
             self.refresh()
@@ -1579,6 +2296,8 @@ class PopcornPi:
         (self.last_kb or self.kb_cells[0][0]).grab_focus()
 
     def region(self, w):
+        if w in self.rate_buttons:
+            return "rate"
         if w in self.ask_buttons:
             return "ask"
         if w in self.kb_pos:
@@ -1607,8 +2326,29 @@ class PopcornPi:
             return False
         j = min(j, n - 1)
         self.tree.set_cursor(Gtk.TreePath(j), None, False)
-        self.tree.scroll_to_cell(Gtk.TreePath(j), None, False, 0, 0)
+        self.keep_visible(j)
         return True
+
+    def keep_visible(self, j, margin=3):
+        """Scroll so the highlighted row has `margin` rows showing below it when moving
+        down and above it when moving up (fewer only at the ends of the list)."""
+        path = Gtk.TreePath(j)
+        rect = self.tree.get_background_area(path, None)
+        h = rect.height
+        if h <= 0:                                   # not laid out yet
+            self.tree.scroll_to_cell(path, None, False, 0, 0)
+            return
+        _x, y = self.tree.convert_bin_window_to_tree_coords(0, rect.y)
+        adj = self.list_sw.get_vadjustment()
+        top, page = adj.get_value(), adj.get_page_size()
+        want = top
+        if y + h * (margin + 1) > top + page:
+            want = y + h * (margin + 1) - page
+        if y - h * margin < want:
+            want = y - h * margin
+        want = max(adj.get_lower(), min(want, adj.get_upper() - page))
+        if want != top:
+            adj.set_value(want)
 
     def nav(self, k, held=False):
         w = self.win.get_focus()
@@ -1622,6 +2362,17 @@ class PopcornPi:
             else:
                 w.clicked()
             return
+        if reg == "rate" or self.rate_idx is not None:
+            if reg != "rate":
+                self.rate_buttons[2].grab_focus()
+            elif k == "BACK":
+                self.answer_rating(None)
+            elif k == "OK":
+                w.clicked()
+            elif k in ("LEFT", "RIGHT"):
+                i = self.rate_buttons.index(w) + (1 if k == "RIGHT" else -1)
+                self.rate_buttons[max(0, min(len(self.rate_buttons) - 1, i))].grab_focus()
+            return
         if reg == "ask" or self.ask_idx is not None:
             if reg != "ask":
                 self.btn_resume.grab_focus()
@@ -1634,6 +2385,9 @@ class PopcornPi:
             return
         if k == "BACK":
             self.back(reg)
+            return
+        if reg == "kb" and w is self.btn_dated and k in ("LEFT", "RIGHT"):
+            self.step_shelf(-1 if k == "LEFT" else 1)
             return
         if reg == "kb":
             r, c = self.kb_pos[w]
@@ -1685,6 +2439,12 @@ class PopcornPi:
         ctrl = ev.state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.MOD1_MASK)
         nav = {"Up": "UP", "Down": "DOWN", "Left": "LEFT", "Right": "RIGHT",
                "Return": "OK", "KP_Enter": "OK", "space": None}
+        if self.rate_idx is not None:
+            if name == "Escape":
+                self.answer_rating(None)
+            elif name in ("Left", "Right", "Return", "KP_Enter"):
+                self.nav({"Left": "LEFT", "Right": "RIGHT"}.get(name, "OK"))
+            return True
         if name == "Escape":
             if self.ask_idx is not None:
                 self.cancel_ask()

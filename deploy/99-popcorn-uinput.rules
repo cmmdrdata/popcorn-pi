@@ -1,0 +1,2 @@
+# Popcorn Pi remote: let the input group (user pi) create the virtual desktop mouse.
+KERNEL=="uinput", SUBSYSTEM=="misc", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"

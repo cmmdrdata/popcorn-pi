@@ -29,6 +29,9 @@ font_scale = 1.0
 # "Recently added" at the top of the list: how many, and how new (days) a video must be.
 new_count = 15
 new_days = 90
+# People who can pick themselves (top row "Who:" button) and rate movies 1-5 stars,
+# separated by commas. Their 4-5 star movies come first in the list. Empty: no Who button.
+people =
 
 [reopen]
 # Bring the menu back (if it was closed to the desktop) when:
