@@ -250,6 +250,45 @@ def load_filmographies():
     return f
 
 
+SUB_EXT = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".smi")
+ENGLISH_WORDS = re.compile(r"\b(the|and|you|what|this|that|is|are|don't|i'm|it's|have|with)\b", re.I)
+
+
+def subtitle_files(video):
+    """Subtitle files VLC loads for this video (their name starts with the video's), and
+    ones switched off by renaming them to <name>.off: (on, off) lists of paths."""
+    d, stem = os.path.split(os.path.splitext(video)[0])
+    on, off = [], []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return on, off
+    for f in sorted(names):
+        if f.startswith(".") or not f.startswith(stem):
+            continue
+        low = f.lower()
+        if low.endswith(SUB_EXT):
+            on.append(os.path.join(d, f))
+        elif low.endswith(".off") and low[:-4].endswith(SUB_EXT):
+            off.append(os.path.join(d, f))
+    return on, off
+
+
+def subtitle_language(path):
+    """'English' or 'not English', guessed from the first lines of a text subtitle file."""
+    if not path.lower().removesuffix(".off").endswith((".srt", ".ass", ".ssa", ".vtt", ".smi")):
+        return None
+    try:
+        with open(path, "rb") as f:
+            t = f.read(30000).decode("utf-8", "replace")
+    except OSError:
+        return None
+    lines = [l for l in t.splitlines() if l.strip() and not re.match(r"^[\d:,.\s>-]+$", l)]
+    if not lines:
+        return None
+    return "English" if sum(1 for l in lines if ENGLISH_WORDS.search(l)) / len(lines) > 0.25 else "not English"
+
+
 def read_directors(path):
     """The '# Director: A, B' line that find_actors writes (none if TMDb had none)."""
     try:
@@ -833,10 +872,13 @@ class PopcornPi:
         self.qlabel.set_ellipsize(Pango.EllipsizeMode.START)
         top.pack_start(self.qlabel, True, True, 12)
         self.btn_rescan = self.button("Rescan", self.rescan)
+        self.btn_restart = self.button("Restart", lambda *_: self.restart())
         self.btn_exit = self.button("Exit to desktop", lambda *_: self.hide_menu())
         top.pack_end(self.btn_exit, False, False, 0)
+        top.pack_end(self.btn_restart, False, False, 0)
         top.pack_end(self.btn_rescan, False, False, 0)
-        self.top_buttons = [self.btn_title, self.btn_actor, self.btn_rescan, self.btn_exit]
+        self.top_buttons = [self.btn_title, self.btn_actor, self.btn_rescan, self.btn_restart,
+                            self.btn_exit]
 
         body = Gtk.Box(spacing=18)
         overlay = Gtk.Overlay()
@@ -877,17 +919,19 @@ class PopcornPi:
                 cells.append(b)
             self.kb_cells.append(cells)
         last = []
-        for label, fn in (("Space", lambda *_: self.type_char(" ")),
-                          ("⌫ Del", lambda *_: self.delete_char()),
-                          ("Clear", lambda *_: self.clear_query())):
+        for label, fn, w in (("^", lambda *_: self.type_char("^"), 1),
+                             ("Space", lambda *_: self.type_char(" "), 2),
+                             ("⌫", lambda *_: self.delete_char(), 1),
+                             ("Clear", lambda *_: self.clear_query(), 2)):
             b = self.button(label, fn, "key")
-            grid.attach(b, len(last), len(KEY_ROWS), 2, 1)
-            last += [b, b]
+            grid.attach(b, len(last), len(KEY_ROWS), w, 1)
+            last += [b] * w
         self.kb_cells.append(last)
         for r, cells in enumerate(self.kb_cells):
             for c, b in enumerate(cells):
                 self.kb_pos.setdefault(b, (r, c))
-        hint = Gtk.Label(label="OK: type or play\nBack: delete / go back\n→ from keys: the list",
+        hint = Gtk.Label(label="OK: type or play\nBack: delete / go back\n→ from keys: the list\n"
+                               "^ first: names that start with it",
                          xalign=0, margin_top=14)
         hint.get_style_context().add_class("dim")
         kbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -987,8 +1031,9 @@ class PopcornPi:
     def refresh(self, keep_cursor=False):
         old = self.current_row() if keep_cursor else None
         rows = []
+        anchored = self.query.startswith("^")      # ^ = must start with what follows
         if self.mode == "title":
-            toks = key(self.query).split()
+            toks = key(self.query.lstrip("^")).split()
             if not toks:
                 pos = {m["path"]: i for i, m in enumerate(self.items)}
                 for i, m in enumerate(self.items):
@@ -1012,6 +1057,10 @@ class PopcornPi:
                 rows += [("movie", i, "new") for i in new]
                 rows += [("movie", i, "recent") for i in recent]
                 rows += [("movie", i, None) for i in range(len(self.items)) if i not in shown]
+            elif anchored:
+                start = " ".join(toks)
+                rows = [("movie", i, None) for i, m in enumerate(self.items)
+                        if key(m["title"]).startswith(start)]
             else:
                 # short words ("er", "7") must start a word, longer ones can be anywhere
                 pats = [(" " + t) if len(t) <= 2 else t for t in toks]
@@ -1042,9 +1091,12 @@ class PopcornPi:
                                  + (f" · {len(other)} other films" if other else "")
                                  + " · Back: actor list")
         else:
-            toks = key(self.query).split()
+            toks = key(self.query.lstrip("^")).split()
             if toks:
+                start = " ".join(toks)
                 def hit(k):
+                    if anchored:
+                        return k.startswith(start)
                     words = k.split()
                     return all(any(w.startswith(t) for w in words) for t in toks)
                 ks = [k for k in self.actor_keys if hit(k)]
@@ -1103,6 +1155,8 @@ class PopcornPi:
         for b in self.cast_buttons:
             self.cast_box.remove(b)
         self.cast_buttons = []
+        if not hasattr(self, "sub_lang"):
+            self.sub_lang = {}           # subtitle file -> guessed language
         row = self.current_row()
         if row is None:
             self.show_image(None)
@@ -1134,6 +1188,17 @@ class PopcornPi:
             self.d_info.set_text((f"Directed by {', '.join(dirs)}\n" if dirs else "")
                                  + f"{'' if rel == '.' else rel + chr(10)}{size}{more}{last}"
                                  + ("" if m["cast"] else "\nNo cast list"))
+            on, off = subtitle_files(m["path"])
+            if on or off:
+                if on:
+                    lang = self.sub_lang.setdefault(on[0], subtitle_language(on[0]))
+                    text = "Subtitles: on" + (f" ({lang})" if lang else "") + "  ·  OK turns them off"
+                else:
+                    text = "Subtitles: off  ·  OK turns them on"
+                b = self.button(text, lambda _b, mm=m: self.toggle_subtitles(mm), "cast")
+                b.get_child().set_xalign(0)
+                self.cast_box.pack_start(b, False, False, 0)
+                self.cast_buttons.append(b)
             people = [(n, "director") for n in dirs] + [tuple(c) for c in m["cast"]]
             for name, char in people[:15]:
                 b = self.button(name + (f"  ·  {char}" if char else ""),
@@ -1169,6 +1234,46 @@ class PopcornPi:
             titles = [self.items[i]["title"] for i, _ in a["movies"][:8]]
             self.d_info.set_text(f"{len(a['movies'])} videos\n\n" + "\n".join(titles)
                                  + ("\n…" if len(a["movies"]) > 8 else "") + "\n\nOK: show them")
+
+    def restart(self):
+        """Close the menu and start it again (picks up a new version, clears a stuck menu).
+        The new copy starts on screen; the lock and control socket are freed by exec."""
+        if self.player is not None:
+            return
+        log("restart requested from the menu")
+        self.status.set_text("Restarting…")
+        args = [a for a in sys.argv[1:] if a != "--hidden"]
+
+        def go():
+            try:
+                os.unlink(SOCK)
+            except OSError:
+                pass
+            os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(sys.argv[0])] + args)
+
+        GLib.timeout_add(300, go)       # let "Restarting…" show first
+
+    def toggle_subtitles(self, m):
+        """Switch a movie's subtitle files off (rename to <name>.off) or back on. VLC only
+        loads a subtitle file whose name matches the video, so this lasts for every
+        later playback; a movie playing now keeps what it loaded."""
+        on, off = subtitle_files(m["path"])
+        done = 0
+        for src in on or off:
+            dst = src + ".off" if on else src[:-4]
+            if os.path.exists(dst):
+                continue
+            try:
+                os.rename(src, dst)
+                done += 1
+            except OSError as e:
+                log("subtitles: can't rename", src, e)
+        log("subtitles", "off" if on else "on", f"({done} file{'s' if done != 1 else ''}):", m["path"])
+        self.status.set_text(f"Subtitles {'off' if on else 'on'} for {m['title']}"
+                             if done else "Couldn't change the subtitle files")
+        self.update_details()
+        if self.cast_buttons:
+            self.cast_buttons[0].grab_focus()
 
     def show_image(self, path):
         """Show the movie's picture; it's read in the background so moving through the
@@ -1216,6 +1321,11 @@ class PopcornPi:
         if self.sel_actor:
             self.sel_actor, self.query = None, self.saved_query
         if ch == " " and (not self.query or self.query.endswith(" ")):
+            return
+        if ch == "^":                   # "starts with": always goes at the front
+            if not self.query.startswith("^"):
+                self.query = "^" + self.query
+                self.refresh()
             return
         self.query += ch.lower() if ch.isalpha() else ch
         self.refresh()
@@ -1586,7 +1696,7 @@ class PopcornPi:
             self.nav(nav[name])
             return True
         ch = chr(Gdk.keyval_to_unicode(ev.keyval) or 0)
-        if not ctrl and ch and (ch.isalnum() or ch in " '-&.,:!?"):
+        if not ctrl and ch and (ch.isalnum() or ch in " '-&.,:!?^"):
             self.type_char(ch)
             return True
         return False
