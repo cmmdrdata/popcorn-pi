@@ -1417,15 +1417,27 @@ class PopcornPi:
         self.watched = self.db.info()
         log("playing", m["path"], f"from {hms(start)}" if start else "")
         self.playing_path, self.player_bus, self.cur_pos = m["path"], None, None
-        self.hide_menu()
-        GLib.timeout_add(2000, self.watch_player)
+        # Leave the menu's window open behind VLC (just stop treating it as on screen), so
+        # when VLC closes the menu is already there instead of a flash of the desktop.
+        self.visible = False
+        self.play_gen = getattr(self, "play_gen", 0) + 1
+        self.pos_t = 0.0
+        GLib.timeout_add(250, self.watch_player, self.play_gen)
 
-    def watch_player(self):
+    def watch_player(self, gen=None):
+        """Every 250 ms: notice VLC closing quickly; every 2 s: read its position."""
+        if gen is not None and gen != getattr(self, "play_gen", 0):
+            return False                    # an older movie's timer
         if self.player is not None and self.player.poll() is None:
-            self.track_position()
-            if time.monotonic() - self.pos_saved_t > 10:
+            now = time.monotonic()
+            if now - self.pos_t >= 2:
+                self.pos_t = now
+                self.track_position()
+            if now - self.pos_saved_t > 10:
                 self.save_position()
             return True
+        if self.player is None:
+            return False
         done = bool(self.cur_pos) and finished(*self.cur_pos)
         self.save_position(final=True)
         self.player = self.player_bus = self.playing_path = self.cur_pos = None
