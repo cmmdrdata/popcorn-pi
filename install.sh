@@ -6,7 +6,7 @@ DEST="$HOME/popcorn-pi"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 echo "== packages"
-sudo apt-get install -y -q python3-gi gir1.2-gtk-3.0 python3-evdev v4l-utils vlc \
+sudo apt-get install -y -q python3-gi gir1.2-gtk-3.0 python3-evdev v4l-utils vlc ffmpeg \
      gir1.2-gtklayershell-0.1 python3-googleapi python3-google-auth-oauthlib >/dev/null
 
 echo "== files"
