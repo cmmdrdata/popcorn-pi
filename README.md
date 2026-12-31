@@ -25,7 +25,7 @@ entry, desktop autostart, the remote service (user) and the watcher service (sys
 - **Back**: deletes a letter, goes back to the keys, or back from an actor's movies.
 - **Exit to desktop** (top right) or Esc hides the menu.
 
-While a movie plays, the remote controls VLC: OK pause, Left/Right ±10 s, Up/Down ±60 s,
+While a movie plays, the remote controls VLC: OK pause, Left/Right ±10 s, Up/Down show/hide the time banner,
 Back stops and returns to the menu.
 
 ## It comes back by itself when
@@ -70,6 +70,8 @@ Look at it with e.g. `sqlite3 ~/.local/share/popcorn-pi/popcorn.db "select * fro
 |---|---|
 | `popcorn_pi.py` | the menu (GTK 3) |
 | `popcorn_remote.py`, `popcorn-remote.service` | TV remote to the menu and VLC (user service) |
+| `popcorn_banner.py` | time banner over the movie (played, left, length) |
+| `youtube_upload.py` | uploads home movies to YouTube as private videos; needs a one-time sign-in (see the top of the file) |
 | `popcorn_watch.py`, `popcorn-watch.service` | reopens the menu on VNC / HDMI / TV events (root service, needed to read CEC and wayvnc) |
 | `popcorn-pi.desktop` | launcher, main-menu entry and autostart |
 | `config.ini.example` | default settings |

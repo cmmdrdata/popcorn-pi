@@ -6,12 +6,14 @@ DEST="$HOME/popcorn-pi"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 echo "== packages"
-sudo apt-get install -y -q python3-gi gir1.2-gtk-3.0 python3-evdev v4l-utils vlc >/dev/null
+sudo apt-get install -y -q python3-gi gir1.2-gtk-3.0 python3-evdev v4l-utils vlc \
+     gir1.2-gtklayershell-0.1 python3-googleapi python3-google-auth-oauthlib >/dev/null
 
 echo "== files"
 mkdir -p "$DEST" "$HOME/bin" "$HOME/.config/systemd/user" "$HOME/.config/autostart" \
          "$HOME/.local/share/applications" "$HOME/.config/popcorn-pi"
-install -m 755 "$SRC/popcorn_pi.py" "$SRC/popcorn_remote.py" "$DEST/"
+install -m 755 "$SRC/popcorn_pi.py" "$SRC/popcorn_remote.py" \
+        "$SRC/popcorn_banner.py" "$SRC/youtube_upload.py" "$DEST/"
 ln -sf "$DEST/popcorn_pi.py" "$HOME/bin/popcorn-pi"
 [ -f "$HOME/.config/popcorn-pi/config.ini" ] || install -m 644 "$SRC/config.ini.example" "$HOME/.config/popcorn-pi/config.ini"
 sed "s|@HOME@|$HOME|g" "$SRC/popcorn-pi.desktop" > "$HOME/.local/share/applications/popcorn-pi.desktop"
@@ -31,6 +33,13 @@ install -m 644 "$SRC/popcorn-remote.service" "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable popcorn-remote.service >/dev/null 2>&1
 systemctl --user restart popcorn-remote.service
+
+echo "== YouTube uploads (daily, carries on after the quota runs out)"
+if ! crontab -l 2>/dev/null | grep -q "popcorn-pi/youtube_upload.py"; then
+  { crontab -l 2>/dev/null || true
+    echo '0 6 * * * /usr/bin/python3 -I $HOME/popcorn-pi/youtube_upload.py --worker >> $HOME/youtube_worker.log 2>&1'
+  } | crontab -
+fi
 
 echo "== watcher service (system)"
 sudo install -d -m 755 /usr/local/lib/popcorn-pi

@@ -11,5 +11,8 @@ sudo rm -rf /usr/local/lib/popcorn-pi
 sudo systemctl daemon-reload
 rm -f "$HOME/.config/autostart/popcorn-pi.desktop" "$HOME/.local/share/applications/popcorn-pi.desktop" \
       "$HOME/Desktop/popcorn-pi.desktop" "$HOME/bin/popcorn-pi"
+if crontab -l 2>/dev/null | grep -q "popcorn-pi/youtube_upload.py"; then
+  crontab -l | grep -v "popcorn-pi/youtube_upload.py" | crontab -
+fi
 rm -rf "$HOME/popcorn-pi"
 echo "Popcorn Pi removed. The TV remote no longer controls VLC; reinstall rpi-scripts' cec_vlc_remote if you want that back."
