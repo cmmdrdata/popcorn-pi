@@ -2492,7 +2492,17 @@ class PopcornPi:
         elif reg == "top":
             i = self.top_buttons.index(w)
             if k == "DOWN":
-                self.focus_kb()
+                # straight down: the details panel under the right-hand buttons,
+                # the list under the middle, the keyboard under the left
+                x = self.center_x(w)
+                lx = self.center_x(self.tree, edge=-1)
+                rx = self.center_x(self.tree, edge=1)
+                if x > rx and self.cast_buttons:
+                    self.cast_buttons[0].grab_focus()
+                elif lx <= x <= rx and self.rows:
+                    self.tree.grab_focus()
+                else:
+                    self.focus_kb()
             elif k in ("LEFT", "RIGHT"):
                 i = max(0, min(len(self.top_buttons) - 1, i + (1 if k == "RIGHT" else -1)))
                 self.top_buttons[i].grab_focus()
@@ -2512,6 +2522,16 @@ class PopcornPi:
                 i += -1 if k == "UP" else 1
                 if 0 <= i < len(self.cast_buttons):
                     self.cast_buttons[i].grab_focus()
+                elif i < 0:                     # up from the top: the buttons above it
+                    x = self.center_x(w)
+                    min(self.top_buttons, key=lambda b: abs(self.center_x(b) - x)).grab_focus()
+
+    def center_x(self, w, edge=0):
+        """A widget's centre (or left/right edge, edge=-1/1) across the window."""
+        a = w.get_allocation()
+        pos = w.translate_coordinates(self.win, 0, 0)
+        x0 = pos[0] if pos else a.x
+        return x0 + (0 if edge < 0 else a.width if edge > 0 else a.width / 2)
 
     def on_key(self, _w, ev):
         name = Gdk.keyval_name(ev.keyval) or ""
