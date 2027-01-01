@@ -25,6 +25,7 @@ import re
 import shlex
 import socket
 import sqlite3
+import string
 import subprocess
 import sys
 import threading
@@ -271,6 +272,14 @@ def rt_stars(pct):
     """87% -> '★★★★☆' (nearest whole star out of five)."""
     n = max(0, min(5, int(pct / 20 + 0.5)))
     return STAR * n + HOLLOW * (5 - n)
+
+
+def role_text(c):
+    """'as Rick', 'director', 'director, as Rick' (see Menu.index_actors), or None."""
+    if c and c.startswith(DIRECTOR):
+        as_ = c[len(DIRECTOR) + 1:]
+        return "director" + (f", as {as_}" if as_ else "")
+    return f"as {c}" if c else None
 
 
 def load_filmographies():
@@ -672,6 +681,95 @@ def scan(cfg, prev=None):
     return items
 
 
+# --- series: episodes of a season, lectures of a course... shown as one entry to open
+SEASON_DIR = re.compile(r"\b(?:season|series)\W*(\d{1,2})\b|\bS(\d{1,2})\b", re.I)
+SHOW_EPISODE = re.compile(r"^(.*?)\s*\bS(\d{1,2}) ?[Ex](\d{1,3})\b", re.I)     # "Lie To Me S01E02", "S01x02 Title"
+SHOW_PAIR = re.compile(r"^(.*[A-Za-z].*?) (\d{2})-(\d{2})\b")                 # "All in the Family 01-02 - Title"
+NUMBERED = re.compile(r"^(?:(?:lecture|lesson|episode|ep|part|chapter|class) ?)?\d{1,3}\b(?!-\d)", re.I)
+
+
+def natural(s):
+    """Sort form in which 'Part 2' comes before 'Part 10'."""
+    return [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.findall(r"\d+|\D+", key(s))]
+
+
+def series_dir(path):
+    """(name, season or None) from the folder a video is in: '.../ER/Season 01' -> ('ER', 1)."""
+    d = os.path.dirname(path)
+    season = None
+    for part in (os.path.basename(d), os.path.basename(os.path.dirname(d))):
+        s = re.sub(r"[._]+", " ", part)
+        m = SEASON_DIR.search(s)
+        if m:
+            season = season if season is not None else int(m.group(1) or m.group(2))
+            s = s[:m.start()]
+        s = tidy(s)
+        j = JUNK.search(s)
+        s = tidy(s[:j.start()] if j and j.start() > 0 else s)
+        s = tidy(re.sub(r"\bcomplete$", "", s, flags=re.I))
+        s = re.sub(r"^TTC\b\W*", "Lectures - ", s)
+        if key(s):
+            return s, season
+    return "", season
+
+
+def find_series(items):
+    """[{"name", "items": [indexes, in episode order]}] for the videos that belong together.
+    Movie collections (Rocky, James Bond) have years in them and are left as single movies."""
+    groups, dirs = {}, collections.defaultdict(list)
+
+    def add(i, name, season):
+        name = string.capwords(name) if name.islower() else name
+        label = f"{name} S{season:02d}" if season is not None else name
+        groups.setdefault(key(label), []).append((i, label))
+
+    for i, m in enumerate(items):
+        path, title = m["path"], m["title"]
+        if is_home_movie(path) or os.path.basename(os.path.dirname(path)).upper() == "VIDEO_TS":
+            continue
+        e = SHOW_EPISODE.match(title) or SHOW_PAIR.match(title)
+        if e:
+            name = tidy(e.group(1)) or series_dir(path)[0]
+            if name:
+                add(i, name, int(e.group(2)))
+                continue
+        dirs[os.path.dirname(path)].append(i)
+    for d, ids in dirs.items():
+        if len(ids) < 3:
+            continue
+        name, season = series_dir(items[ids[0]]["path"])
+        most = 0.8 * len(ids)
+        if name and season is not None and SEASON_DIR.search(re.sub(r"[._]+", " ", os.path.basename(d))):
+            for i in ids:                                   # a "Season 2" folder
+                add(i, name, season)
+            continue
+        numbered = [i for i in ids if NUMBERED.match(items[i]["title"])]
+        if name and len(numbered) >= most and sum(1 for i in ids if items[i]["year"]) < len(ids) / 2:
+            if not name.startswith("Lectures") and re.match(r"lecture", items[numbered[0]]["title"], re.I):
+                name = "Lectures - " + name
+            for i in ids:                                   # "Lecture01 ...", "Part 1 - ..."
+                add(i, name, None)
+            continue
+        starts = collections.defaultdict(list)              # "Modern Marvels - Title"
+        for i in ids:
+            a, dash, _ = items[i]["title"].partition(" - ")
+            if dash and re.match(r"[A-Za-z]", a):
+                starts[key(a)].append((i, tidy(a)))
+        best = max(starts.values(), key=len, default=[])
+        if len(best) >= max(5, most):
+            for i, a in best:
+                add(i, a, None)
+    out = []
+    for g in groups.values():
+        if len(g) < 2:
+            continue
+        names = collections.Counter(label for _i, label in g)
+        name = max(names, key=lambda n: (names[n], sum(c.isupper() for c in n)))
+        out.append({"name": name, "items": sorted((i for i, _l in g),
+                                                  key=lambda i: (natural(items[i]["title"]), items[i]["path"]))})
+    return out
+
+
 def load_json(path, default):
     try:
         with open(path) as f:
@@ -838,6 +936,9 @@ def when(t):
     return f"{day}, {time.strftime('%-I:%M %p', lt).lower()}"
 
 
+WATCHED_DAYS = 30       # a video played in the last this many days gets a green tick in the lists
+
+
 # --------------------------------------------------------- single instance
 def send(cmd, timeout=2.0):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -937,6 +1038,7 @@ class PopcornPi:
         self.mode = "title"          # or "actor"
         self.query = ""
         self.sel_actor = None        # actor key while showing that actor's movies
+        self.sel_series = None       # series key while its episodes are listed
         self.saved_query = ""
         self.nav_stack = []          # where Back returns to after opening an actor
         self.yt_button = None        # (button, path) of the YouTube upload button shown
@@ -972,8 +1074,50 @@ class PopcornPi:
                 m["copies"] = [{"path": p, "size": sizes[p]} for p in paths if p != best]
                 m["path"], m["size"] = best, sizes[best]
 
+    def index_series(self):
+        """self.series: {key: series}; self.main_rows: the full list, a series as one row."""
+        self.series, self.series_of = {}, {}
+        for s in find_series(self.items):
+            k = key(s["name"])
+            # "lie to me season 1" finds it as well as "lie to me s01"
+            s["_key"] = f" {k} " + re.sub(r"\bs(\d\d)$", lambda m: f"season {int(m.group(1))}", k) + " "
+            s["image"] = next((self.items[i]["image"] for i in s["items"] if self.items[i].get("image")), None)
+            self.series[k] = s
+            for i in s["items"]:
+                self.series_of[i] = k
+        rows = [(sort_key(s["name"]), 0, ("series", k, None)) for k, s in self.series.items()]
+        rows += [(sort_key(m["title"]), m["year"] or 0, ("movie", i, None))
+                 for i, m in enumerate(self.items) if i not in self.series_of]
+        self.main_rows = [r for *_x, r in sorted(rows, key=lambda r: r[:2])]
+        if self.__dict__.get("sel_series") not in self.series:
+            self.sel_series = None
+
+    def search_rows(self, hit_movie, hit_name):
+        """Matches for a title search: the series when its name (or every episode) matches,
+        otherwise just the episodes that do."""
+        rows = []
+        for r in self.main_rows:
+            if r[0] == "movie":
+                if hit_movie(self.items[r[1]]):
+                    rows.append(r)
+                continue
+            s = self.series[r[1]]
+            hits = [i for i in s["items"] if hit_movie(self.items[i])]
+            if hit_name(s) or len(hits) == len(s["items"]):
+                rows.append(r)
+            else:
+                rows += [("movie", i, None) for i in hits]
+        return rows
+
+    def open_series(self, k):
+        self.nav_stack = (self.nav_stack + [self.snapshot()])[-20:]
+        self.sel_series = k
+        self.refresh()
+        self.tree.grab_focus()
+
     def index_actors(self):
         self.prefer_watched_copy()
+        self.index_series()
         self.actors = {}
         for i, m in enumerate(self.items):
             m["_key"] = " " + key(m["title"] + " " + str(m["year"] or "") + " "
@@ -999,14 +1143,16 @@ class PopcornPi:
         self.index_other_films()
 
     def index_other_films(self):
-        """Each actor's films that aren't in the library, from find_actors --filmographies:
-        [(title, year, character), ...], newest first."""
+        """Each person's films that aren't in the library, from find_actors --filmographies:
+        [(title, year, character, id), ...], newest first. A film they directed has
+        DIRECTOR (plus "|character" if they also acted in it) as its character."""
         movies, people = self.filmo.get("movies", {}), self.filmo.get("people", {})
         lib_ids = {m["tmdb"] for m in self.items if m.get("tmdb")}
         lib_titles = {(sort_key(m["title"]), m["year"]) for m in self.items}
         pid_of = {}                          # actor key -> TMDb person id
         for mid in lib_ids:
-            for pid, name in movies.get(mid, {}).get("people", []):
+            mv = movies.get(mid, {})
+            for pid, name in mv.get("people", []) + mv.get("directors", []):
                 pid_of.setdefault(key(name), str(pid))
         try:
             have = set(os.listdir(ACTOR_PHOTOS))
@@ -1016,9 +1162,16 @@ class PopcornPi:
             pid = pid_of.get(k)
             a["photo"] = os.path.join(ACTOR_PHOTOS, pid + ".jpg") if pid and pid + ".jpg" in have else None
             p = people.get(pid, {})
-            a["other"] = [(t, y, ch, str(fid)) for fid, t, y, ch in p.get("films", [])
-                          if str(fid) not in lib_ids and (sort_key(t), y) not in lib_titles
-                          and not NOT_A_ROLE.search(ch or "")]
+            acted = {str(fid): (t, y, ch) for fid, t, y, ch in p.get("films", [])
+                     if not NOT_A_ROLE.search(ch or "")}
+            films = []
+            for fid, t, y in p.get("directed", []):
+                ch = acted.pop(str(fid), (0, 0, ""))[2]
+                films.append((t, y, DIRECTOR + ("|" + ch if ch else ""), str(fid)))
+            films += [(t, y, ch, fid) for fid, (t, y, ch) in acted.items()]
+            films.sort(key=lambda x: -(x[1] or 0))
+            a["other"] = [x for x in films if x[3] not in lib_ids
+                          and (sort_key(x[0]), x[1]) not in lib_titles]
 
     def reload_scores(self):
         def work():
@@ -1323,18 +1476,31 @@ class PopcornPi:
     def esc(self, s):
         return GLib.markup_escape_text(s)
 
+    def last_watched(self, m):
+        """When the video (any of its copies) was last played, 0 if never."""
+        return max((self.watched.get(p, (0,))[0] or 0)
+                   for p in [m["path"]] + [c["path"] for c in m.get("copies") or []])
+
+    def watched_mark(self, t):
+        """'✓ watched today, 8:57 am' to go after a title, or '' if that's not recent."""
+        if not t or time.time() - t > WATCHED_DAYS * 86400:
+            return ""
+        return f"   <span foreground='#7ddc7d'>✓ watched {when(t)}</span>"
+
     def movie_markup(self, m, extra=None, tag=None):
         t = self.esc(m["title"]) + (f" ({m['year']})" if m["year"] else "")
         notes = []
-        if m.get("folder"):
+        if m.get("folder") and not self.sel_series:
             notes.append(self.esc(m["folder"]))
         if extra:
             notes.append(self.esc(extra))
         sp = self.positions.get(m["path"])
         if sp:
             notes.append(f"resume at {hms(sp['pos'])}")
-        if tag == "recent" and self.watched.get(m["path"], (None,))[0]:
-            notes.append("watched " + when(self.watched[m["path"]][0]))
+        seen = self.last_watched(m)
+        mark = self.watched_mark(seen)
+        if seen and not mark and (tag == "recent" or self.shelf == "recent"):
+            notes.append("watched " + when(seen))
         if tag == "new" and m.get("added"):
             notes.append("added " + day(m["added"]))
         n = self.stars(m) if self.user else 0
@@ -1344,7 +1510,7 @@ class PopcornPi:
         elif rt is not None:
             notes.insert(0, f"<span foreground='{RT_COLOR}'>{rt_stars(rt)}</span>")
         prefix = {"recent": "▶ ", "new": "<span foreground='#f5c518'><b>NEW</b></span>  "}.get(tag, "")
-        return f"{prefix}<b>{t}</b>" + (f"   <span foreground='#a0a0aa'>{'  ·  '.join(notes)}</span>"
+        return f"{prefix}<b>{t}</b>{mark}" + (f"   <span foreground='#a0a0aa'>{'  ·  '.join(notes)}</span>"
                                          if notes else "")
 
     def refresh(self, keep_cursor=False):
@@ -1360,6 +1526,11 @@ class PopcornPi:
             rows = ([("save", self.renaming, new)] if new else []) + [("cancel", self.renaming, None)]
             self.qlabel.set_text(self.qshow("Rename to: "))
             self.status.set_text("Type the new name · → then OK on Save")
+        elif self.mode == "title" and self.sel_series:
+            s = self.series[self.sel_series]
+            rows = [("movie", i, None) for i in s["items"]]
+            self.qlabel.set_text(s["name"])
+            self.status.set_text(f"{len(rows)} videos · Back: all titles")
         elif self.mode == "title":
             toks = key(self.query.lstrip("^")).split()
             if self.shelf:
@@ -1374,11 +1545,15 @@ class PopcornPi:
                     for c in m.get("copies") or []:
                         pos.setdefault(c["path"], i)
                 cutoff = time.time() - self.cfg["new_days"] * 86400
-                new, per_dir = [], {}
+                new, per_dir, new_series = [], {}, []
                 for i in sorted(range(len(self.items)), key=lambda i: -(self.items[i].get("added") or 0)):
                     m = self.items[i]
-                    if len(new) >= self.cfg["new_count"] or (m.get("added") or 0) < cutoff:
+                    if len(new) + len(new_series) >= self.cfg["new_count"] or (m.get("added") or 0) < cutoff:
                         break
+                    if i in self.series_of:                # new episodes: their series, once
+                        if self.series_of[i] not in new_series:
+                            new_series.append(self.series_of[i])
+                        continue
                     dk = os.path.dirname(m["path"])
                     if per_dir.get(dk, 0) >= 3:            # a new season doesn't fill the list
                         continue
@@ -1394,19 +1569,23 @@ class PopcornPi:
                                             if p in pos and pos[p] not in shown))[:10]
                 shown |= set(recent)
                 rows += [("movie", i, "fav") for i in fav]
+                rows += [("series", k, "new") for k in new_series]
                 rows += [("movie", i, "new") for i in new]
                 rows += [("movie", i, "recent") for i in recent]
-                rows += [("movie", i, None) for i in range(len(self.items)) if i not in shown]
+                rows += [r for r in self.main_rows
+                         if (r[1] not in shown if r[0] == "movie" else r[1] not in new_series)]
             elif anchored:
                 start = " ".join(toks)
-                rows = [("movie", i, None) for i, m in enumerate(self.items)
-                        if key(m["title"]).startswith(start)]
+                rows = self.search_rows(lambda m: key(m["title"]).startswith(start),
+                                        lambda s: key(s["name"]).startswith(start))
             else:
                 # short words ("er", "7") must start a word, longer ones can be anywhere
                 pats = [(" " + t) if len(t) <= 2 else t for t in toks]
-                rows = [("movie", i, None) for i, m in enumerate(self.items)
-                        if all(t in m["_key"] for t in pats)]
-            n = sum(1 for r in rows if r[2] not in ("recent", "new", "fav"))
+                def hit(m):
+                    return all(t in m["_key"] for t in pats)
+                rows = self.search_rows(hit, hit)
+            n = sum(len(self.series[r[1]]["items"]) if r[0] == "series" else 1
+                    for r in rows if r[2] not in ("recent", "new", "fav"))
             self.qlabel.set_text(self.qshow(f"{SHELF_NAMES[self.shelf]}: " if self.shelf
                                             else "Search titles: "))
             self.status.set_text((f"{n} home movies still have number names · → then Rename…"
@@ -1420,12 +1599,7 @@ class PopcornPi:
             a = self.actors[self.sel_actor]
             ms = sorted(a["movies"], key=lambda x: (-(self.items[x[0]]["year"] or 0),
                                                      sort_key(self.items[x[0]]["title"])))
-            def role(c):
-                if c and c.startswith(DIRECTOR):
-                    as_ = c[len(DIRECTOR) + 1:]
-                    return "director" + (f", as {as_}" if as_ else "")
-                return f"as {c}" if c else None
-            rows = [("movie", i, role(c)) for i, c in ms]
+            rows = [("movie", i, role_text(c)) for i, c in ms]
             if len(self.unique_movies(self.sel_actor)) > 1:
                 rows.insert(0, ("shuffle", self.sel_actor, None))
             other = a.get("other") or []
@@ -1469,6 +1643,12 @@ class PopcornPi:
                 m = self.items[ref]
                 tag = extra if extra in ("recent", "new", "fav") else None
                 self.store.append([self.movie_markup(m, None if tag else extra, tag)])
+            elif kind == "series":
+                s = self.series[ref]
+                new = "<span foreground='#f5c518'><b>NEW</b></span>  " if extra == "new" else ""
+                self.store.append([f"{new}<span foreground='#f5c518'>▤</span> <b>{self.esc(s['name'])}</b>   <span foreground='#a0a0aa'>"
+                                   f"{len(s['items'])} videos</span>"
+                                   + self.watched_mark(max(self.last_watched(self.items[i]) for i in s["items"]))])
             elif kind == "shuffle":
                 n = len(self.unique_movies(ref))
                 self.store.append([f"<span foreground='#f5c518'><b>Shuffle play</b></span>   "
@@ -1493,7 +1673,7 @@ class PopcornPi:
                 self.store.append([f"<span foreground='#8a8a94'>{self.esc(t)}"
                                    + (f" ({y})" if y else "") + "</span>"
                                    + (f"   <span foreground='{RT_COLOR}'>{rt_stars(rt)}</span>" if rt is not None else "")
-                                   + (f"   <span foreground='#6a6a74'>as {self.esc(ch)}</span>" if ch else "")])
+                                   + (f"   <span foreground='#6a6a74'>{self.esc(role_text(ch))}</span>" if ch else "")])
             else:
                 a = self.actors[ref]
                 n = len(a["movies"])
@@ -1532,6 +1712,7 @@ class PopcornPi:
             return
         kind, ref, _ = row
         self.show_image((self.items[ref].get("image") or self.frame_for(self.items[ref])) if kind == "movie"
+                        else self.series[ref]["image"] if kind == "series"
                         else (self.actors.get(ref) or {}).get("photo"))
         if kind == "movie":
             m = self.items[ref]
@@ -1639,15 +1820,23 @@ class PopcornPi:
             a = self.actors[ref]
             if kind == "header":
                 self.d_title.set_text("Other films")
-                self.d_info.set_text(f"Films with {a['name']} that aren't in your library "
-                                     "(from TMDb). They can't be played here.")
+                self.d_info.set_text(f"Films with or directed by {a['name']} that aren't in "
+                                     "your library (from TMDb). They can't be played here.")
             else:
                 t, y, ch, fid = a["other"][row[2]]
                 rt = self.rt.get(fid)
                 self.d_title.set_text(t + (f" ({y})" if y else ""))
-                self.d_info.set_text((f"{a['name']} as {ch}\n\n" if ch else f"With {a['name']}\n\n")
+                self.d_info.set_text((f"{a['name']}: {role_text(ch)}\n\n" if ch else f"With {a['name']}\n\n")
                                      + (f"Rotten Tomatoes {rt}%  {rt_stars(rt)}\n" if rt is not None else "")
                                      + "Not in your library")
+        elif kind == "series":
+            s = self.series[ref]
+            eps = [self.items[i] for i in s["items"]]
+            seen = sum(1 for m in eps if self.watched.get(m["path"], (None,))[0])
+            self.d_title.set_text(s["name"])
+            self.d_info.set_text(f"{len(eps)} videos" + (f" · {seen} played" if seen else "") + "\n\n"
+                                 + "\n".join(m["title"] for m in eps[:8])
+                                 + ("\n…" if len(eps) > 8 else "") + "\n\nOK: show them")
         elif kind == "shuffle":
             a = self.actors[ref]
             n = len(self.unique_movies(ref))
@@ -1863,6 +2052,7 @@ class PopcornPi:
         log("deleted (moved to .deleted):", path, f"({len(moved)} files)")
         had_copies = bool(m.get("copies"))
         self.items = [x for x in self.items if x["path"] != path]
+        self.index_actors()                   # the lists refer to videos by number
         self.end_delete()
         self.status.set_text(f"Deleted {m['title']}")
         if had_copies:
@@ -2204,7 +2394,7 @@ class PopcornPi:
     def set_mode(self, mode):
         self.renaming = None
         self.deleting = None
-        self.nav_stack = []
+        self.nav_stack, self.sel_series = [], None
         if self.shelf:
             self.set_shelf(None)
         self.mode, self.sel_actor, self.query = mode, None, ""
@@ -2214,6 +2404,8 @@ class PopcornPi:
         if self.sel_actor:
             self.sel_actor, self.query = None, self.saved_query
             self.nav_stack = []
+        if self.sel_series and not self.renaming and not self.deleting:      # typing: a new search
+            self.sel_series, self.query, self.nav_stack = None, "", []
         pos = self.qcur()
         if ch == " " and (pos == 0 or self.query[pos - 1] == " "):
             return
@@ -2237,6 +2429,9 @@ class PopcornPi:
         self.refresh()
 
     def delete_char(self):
+        if self.sel_series and not self.renaming and not self.deleting:
+            self.back("list")
+            return
         pos = self.qcur()
         if pos > 0:
             self.set_q(self.query[:pos - 1] + self.query[pos:], pos - 1)
@@ -2273,7 +2468,7 @@ class PopcornPi:
         return f"◀   {SHELF_NAMES[self.shelf]}   ▶"
 
     def set_shelf(self, shelf):
-        self.shelf = shelf
+        self.shelf, self.sel_series = shelf, None
         if shelf:
             self.mode, self.sel_actor = "title", None
         self.btn_dated.set_label(self.shelf_label())
@@ -2358,7 +2553,7 @@ class PopcornPi:
         return count
 
     def clear_query(self):
-        self.query, self.sel_actor = "", None
+        self.query, self.sel_actor, self.sel_series = "", None, None
         self.nav_stack = []
         self.refresh()
 
@@ -2368,12 +2563,13 @@ class PopcornPi:
         at = None
         if row and row[0] == "movie":
             at = ("movie", self.items[row[1]]["path"])
-        elif row and row[0] == "actor":
-            at = ("actor", row[1])
-        return (self.mode, self.query, self.sel_actor, self.shelf, at)
+        elif row and row[0] in ("actor", "series"):
+            at = (row[0], row[1])
+        return (self.mode, self.query, self.sel_actor, self.sel_series, self.shelf, at)
 
     def restore(self, snap):
-        mode, query, sel, shelf, at = snap
+        mode, query, sel, series, shelf, at = snap
+        self.sel_series = series if series in self.series else None
         if shelf != self.shelf:
             self.shelf = shelf
             self.btn_dated.set_label(self.shelf_label())
@@ -2384,7 +2580,7 @@ class PopcornPi:
         if at:
             for j, r in enumerate(self.rows):
                 if (at[0] == "movie" and r[0] == "movie" and self.items[r[1]]["path"] == at[1]) or \
-                   (at[0] == "actor" and r[0] == "actor" and r[1] == at[1]):
+                   (at[0] in ("actor", "series") and r[0] == at[0] and r[1] == at[1]):
                     self.tree.set_cursor(Gtk.TreePath(j), None, False)
                     self.tree.scroll_to_cell(Gtk.TreePath(j), None, True, 0.3, 0)
                     break
@@ -2398,7 +2594,7 @@ class PopcornPi:
         # Back returns here: the title search, the actor search, or the actor whose
         # movie this actor was picked from, with the same row highlighted
         self.nav_stack = (self.nav_stack + [self.snapshot()])[-20:]
-        self.mode, self.sel_actor = "actor", k
+        self.mode, self.sel_actor, self.sel_series = "actor", k, None
         self.refresh()
         self.tree.grab_focus()
 
@@ -2423,6 +2619,8 @@ class PopcornPi:
             return
         if kind == "actor":
             self.show_actor(ref)
+        elif kind == "series":
+            self.open_series(ref)
         elif kind == "shuffle":
             self.start_shuffle(ref)
         else:
@@ -2655,8 +2853,12 @@ class PopcornPi:
         if self.renaming and not self.query and region in ("kb", "list"):
             self.end_rename()
             return
-        if self.sel_actor and self.nav_stack:
+        if (self.sel_actor or self.sel_series) and self.nav_stack:
             self.restore(self.nav_stack.pop())
+        elif self.sel_series:
+            self.sel_series = None
+            self.refresh()
+            self.tree.grab_focus()
         elif self.sel_actor:
             self.sel_actor, self.query = None, self.saved_query
             self.refresh()
