@@ -864,8 +864,14 @@ def hms(sec):
 
 
 def finished(pos, length):
-    """Close enough to the end (into the credits) to count as watched."""
-    return length - pos < max(240, 0.04 * length)
+    """Close enough to the end (into the credits) to count as watched. A feature film
+    gets its last 4 min (or 4%); a short home video only its last 5% (at least 10 s)."""
+    return length - pos < min(max(240, 0.04 * length), max(10, 0.05 * length))
+
+
+def resume_from(length):
+    """How far in a stop must be to keep as a resume point: a minute, less for short videos."""
+    return min(60, max(10, 0.1 * (length or 0)))
 
 KEY_ROWS = ["ABCDEF", "GHIJKL", "MNOPQR", "STUVWX", "YZ0123", "456789"]
 COLS = 6
@@ -2057,6 +2063,8 @@ class PopcornPi:
             ok = grab_frame(path, out, at)
 
             def done():
+                if ok:
+                    self.keep_resume(path, at)
                 self.img_cache.pop(out, None)          # show the new picture, not the old one
                 self.__dict__.setdefault("frames_failed", set()).discard(out)
                 self.status.set_text(f"New picture for {m['title']}" if ok else "Couldn't take the picture")
@@ -2068,6 +2076,19 @@ class PopcornPi:
                 return False
             GLib.idle_add(done)
         threading.Thread(target=work, daemon=True).start()
+
+    def keep_resume(self, path, at):
+        """After taking a picture at `at`: if the movie was only played to find that scene
+        (stopped before the old resume point), put the old resume point back."""
+        rb = self.__dict__.get("resume_before", {}).pop(path, None)
+        if not rb or at >= rb["pos"]:
+            return
+        self.positions[path] = rb
+        self.db.set_position(path, rb["pos"], rb.get("length"))
+        log("picture: kept the resume point", path, hms(rb["pos"]))
+        row = self.current_row()
+        if row and row[0] == "movie" and self.items[row[1]]["path"] == path:
+            self.update_details()
 
     def frame_done(self, path, out, ok):
         if not ok:
@@ -2447,6 +2468,9 @@ class PopcornPi:
                 self.ask_resume(idx, sp)
                 return
             start = sp["pos"] if self.cfg["resume"] == "always" else 0
+        # the resume point before this viewing: "Picture: use the scene" puts it back if
+        # the viewing was only to find a scene earlier in the movie
+        self.__dict__.setdefault("resume_before", {})[m["path"]] = dict(sp) if sp else None
         cmd = list(self.cfg["command"])
         if os.path.basename(cmd[0]).startswith(("vlc", "cvlc")) and not self.subs_on(m):
             cmd.append("--no-spu")                  # subtitles off unless turned on for this movie
@@ -2562,9 +2586,11 @@ class PopcornPi:
             # where it was last stopped, even in the first minute: for "Picture: use the scene"
             self.__dict__.setdefault("last_stop", {})[self.playing_path] = pos
         before = self.positions.get(self.playing_path)
-        if finished(pos, length) or (pos < 60 and final):
-            self.positions.pop(self.playing_path, None)      # watched (or barely started)
-        elif pos >= 60:
+        if finished(pos, length):
+            self.positions.pop(self.playing_path, None)      # watched
+        elif pos < resume_from(length):
+            pass        # stopped right at the start: keep any earlier resume point
+        else:
             self.positions[self.playing_path] = {"pos": round(pos), "length": round(length),
                                                  "t": int(time.time())}
         after = self.positions.get(self.playing_path)

@@ -31,7 +31,11 @@ window { background-color: rgba(0,0,0,0); }
 .strip { background-color: rgba(12,12,16,0.78); border-radius: 14px; padding: 14px 30px; }
 .title { color: #f5c518; font-size: 30px; font-weight: bold; }
 .times { color: #ffffff; font-size: 30px; }
+.speeds { color: #bbbbbb; font-size: 30px; }
 """
+SPEEDS = [1.0, 1.5, 2.0, 2.5, 3.0]
+SPEED_FILE = os.path.join(RUNTIME, "popcorn-speed-mode")   # written by popcorn_remote.py
+SPEED_IDLE = 10
 
 
 def hms(sec):
@@ -57,8 +61,12 @@ class Banner(Gtk.Window):
         css.load_from_data(CSS)
         Gtk.StyleContext.add_provider_for_screen(self.get_screen(), css,
                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.get_style_context().add_class("strip")
         box = Gtk.Box(spacing=24)
-        box.get_style_context().add_class("strip")
+        self.speeds = Gtk.Label()
+        self.speeds.get_style_context().add_class("speeds")
+        self.speeds.set_no_show_all(True)
         self.title = Gtk.Label()
         self.title.get_style_context().add_class("title")
         self.title.set_max_width_chars(40)
@@ -67,10 +75,12 @@ class Banner(Gtk.Window):
         self.times.get_style_context().add_class("times")
         box.pack_start(self.title, False, False, 0)
         box.pack_start(self.times, False, False, 0)
-        self.add(box)
+        outer.pack_start(self.speeds, False, False, 0)
+        outer.pack_start(box, False, False, 0)
+        self.add(outer)
         self.missing = 0
         if self.update():
-            GLib.timeout_add(1000, self.update)
+            GLib.timeout_add(300, self.update)          # quick enough to follow speed changes
             self.show_all()
         else:
             GLib.idle_add(Gtk.main_quit)
@@ -96,6 +106,10 @@ class Banner(Gtk.Window):
             meta = self.call(name, MPRIS + ".Player", "Metadata")
             pos = self.call(name, MPRIS + ".Player", "Position") / 1e6
             status = self.call(name, MPRIS + ".Player", "PlaybackStatus")
+            try:
+                rate = float(self.call(name, MPRIS + ".Player", "Rate"))
+            except GLib.Error:
+                rate = 1.0
         except GLib.Error:
             self.missing += 1
             if self.missing >= 3:                    # VLC closed: go away
@@ -109,13 +123,28 @@ class Banner(Gtk.Window):
         self.title.set_text(title)
         parts = ["%s played" % hms(pos)]
         if length > 0:
-            left = length - pos
+            left = (length - pos) / max(rate, 0.1)        # real time left at this speed
             parts += ["%s left" % hms(left), "%s long" % hms(length)]
             if status == "Playing":
                 parts.append("ends " + time.strftime("%-I:%M:%S %p", time.localtime(time.time() + left)))
+        if abs(rate - 1) > 0.01:
+            parts.append("%g× speed" % round(rate, 2))
         if status == "Paused":
             parts.append("paused")
         self.times.set_text("  ·  ".join(parts))
+        try:
+            mode = time.time() - os.stat(SPEED_FILE).st_mtime < SPEED_IDLE
+        except OSError:
+            mode = False
+        if mode:
+            cur = min(SPEEDS, key=lambda v: abs(v - rate))
+            marks = ["<span foreground='#f5c518' weight='bold'>[ %g× ]</span>" % v if v == cur
+                     else "%g×" % v for v in SPEEDS]
+            self.speeds.set_markup("Speed:   " + "    ".join(marks)
+                                   + "      ◀ ▶ change  ·  ▼ done")
+            self.speeds.show()
+        else:
+            self.speeds.hide()
         return True
 
 

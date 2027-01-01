@@ -6,13 +6,16 @@ The Pi's kernel turns CEC remote buttons from the TV into key events on
 
   * VLC playing     -> VLC (MPRIS): OK play/pause, Right/Left +/-10 s,
                        Up = time banner (played, left, length), Down = hide it,
+                       Up twice = speed: Right/Left step 1x-1.5x-2x-2.5x-3x,
+                       Down/OK/Back (or 10 s idle) = done,
                        Back = stop and return to the menu
                        (for a movie started from the menu; otherwise Back
                        leaves fullscreen, or stops).
   * menu on screen  -> the menu, over its control socket.
   * desktop         -> a mouse: arrows move the pointer (faster the longer
-                       they're held), OK = left click, a quick tap of Back =
-                       Esc; holding Back for 2 seconds opens the menu.
+                       they're held), OK = left click, Back = open
+                       Popcorn Pi (starts it if needed); holding Back
+                       1.5 s = Esc.
                        Needs /dev/uinput writable by the input group
                        (deploy/99-popcorn-uinput.rules); without it the keys
                        go to the desktop as before.
@@ -92,6 +95,16 @@ class Pointer:
     @property
     def ok(self):
         return self.mouse is not None
+
+    def nudge(self):
+        """Move the pointer 1 px and back. A new mouse device makes the desktop show the
+        pointer; VLC (and the menu) hide it again only after they see it move."""
+        if not self.mouse:
+            return
+        for dx in (1, -1):
+            self.mouse.write(e.EV_REL, e.REL_X, dx)
+            self.mouse.syn()
+            time.sleep(0.05)
 
     def key(self, name, value):
         now = time.monotonic()
@@ -225,7 +238,75 @@ def banner_hide():
     return "time banner off"
 
 
+# ------------------------------------------------------------- playback speed
+SPEEDS = [1.0, 1.5, 2.0, 2.5, 3.0]
+SPEED_FILE = os.path.join(RUNTIME, "popcorn-speed-mode")   # present = the banner shows the speeds
+SPEED_IDLE = 10
+UP_TWICE = 2.0
+_last_up = [0.0]
+
+
+def speed_mode():
+    try:
+        return time.time() - os.stat(SPEED_FILE).st_mtime < SPEED_IDLE
+    except OSError:
+        return False
+
+
+def speed_touch(on=True):
+    if on:
+        with open(SPEED_FILE, "w"):
+            pass
+    else:
+        try:
+            os.remove(SPEED_FILE)
+        except OSError:
+            pass
+
+
+def get_rate():
+    out = dbus("org.freedesktop.DBus.Properties.Get", f"string:{PLAYER}", "string:Rate", reply=True)
+    m = re.search(r"double ([\d.]+)", out)
+    return float(m.group(1)) if m else 1.0
+
+
+def step_speed(d):
+    r = get_rate()
+    i = min(range(len(SPEEDS)), key=lambda k: abs(SPEEDS[k] - r))
+    new = SPEEDS[max(0, min(len(SPEEDS) - 1, i + d))]
+    dbus("org.freedesktop.DBus.Properties.Set", f"string:{PLAYER}", "string:Rate",
+         f"variant:double:{new}")
+    speed_touch()
+    return f"speed {new:g}x"
+
+
+def banner_running():
+    try:
+        os.kill(int(open(os.path.join(RUNTIME, "popcorn-banner.pid")).read()), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def vlc_key(name, from_menu):
+    now = time.monotonic()
+    if name == "UP":
+        twice = now - _last_up[0] < UP_TWICE or banner_running()
+        _last_up[0] = now
+        if twice:
+            speed_touch()
+            if not banner_running():
+                banner_show()
+            log("UP -> speed choices")
+            return
+    if speed_mode():
+        if name in ("RIGHT", "FF", "LEFT", "REW"):
+            log(name, "->", step_speed(1 if name in ("RIGHT", "FF") else -1))
+            return
+        if name in ("DOWN", "OK", "BACK"):
+            speed_touch(False)
+            log(name, "-> speed choices closed")
+            return
     small, big = jumps()
     acts = {
         "OK": lambda: dbus(f"{PLAYER}.PlayPause"), "PLAYPAUSE": lambda: dbus(f"{PLAYER}.PlayPause"),
@@ -273,6 +354,8 @@ def main():
     cec_setup()
     log("started")
     pointer = Pointer()
+    time.sleep(1)                   # let the desktop pick up the new mouse, then hide its pointer
+    pointer.nudge()
     dev, grabbed, last_check, last_vlc_check = None, False, 0.0, 0.0
     state, vlc, back_down, back_fired = None, False, None, False
     while True:
@@ -319,17 +402,21 @@ def main():
                     continue
                 name = NAMES[ev.code]
                 # long press of Back on the desktop opens the menu
+                # on the desktop: a tap of Back opens Popcorn Pi (starting it if it isn't
+                # running); holding Back 1.5 s sends Esc instead, for closing a dialog
                 if name == "BACK" and not vlc and state != "visible":
                     if ev.value == 1:
                         back_down, back_fired = time.monotonic(), False
                     elif back_down and not back_fired and time.monotonic() - back_down >= LONG_PRESS:
                         back_fired = True
+                        if pointer.ok and grabbed:
+                            pointer.esc()
+                            log("long Back -> Esc")
+                    elif ev.value == 0 and back_down and not back_fired:
                         pointer.stop()
-                        log("long Back -> open menu")
+                        log("Back -> open menu")
                         open_menu()
                         last_check = 0
-                    elif ev.value == 0 and back_down and not back_fired and pointer.ok and grabbed:
-                        pointer.esc()                       # a quick tap: Esc
                     if ev.value == 0:
                         back_down = None
                     continue
