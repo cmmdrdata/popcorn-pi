@@ -1482,10 +1482,13 @@ class PopcornPi:
                    for p in [m["path"]] + [c["path"] for c in m.get("copies") or []])
 
     def watched_mark(self, t):
-        """'✓ watched today, 8:57 am' to go after a title, or '' if that's not recent."""
+        """'✓ watched today' to go after a title, or '' if that's not recent."""
         if not t or time.time() - t > WATCHED_DAYS * 86400:
             return ""
-        return f"   <span foreground='#7ddc7d'>✓ watched {when(t)}</span>"
+        d = time.localtime(t)[:3]                  # the time of day is in the details panel
+        label = ("today" if d == time.localtime()[:3] else
+                 "yesterday" if d == time.localtime(time.time() - 86400)[:3] else day(t))
+        return f"   <span foreground='#7ddc7d'>✓ watched {label}</span>"
 
     def movie_markup(self, m, extra=None, tag=None):
         t = self.esc(m["title"]) + (f" ({m['year']})" if m["year"] else "")
